@@ -118,6 +118,25 @@
     }
   }
 
+  const PHONE_OR_VIRTUAL_RE = /phone|link|droidcam|iriun|camo|epoccam|ivcam|continuity|android|iphone|ipad|mobile|pixel|samsung|galaxy|virtual|obs|snap camera|manycam|xsplit|vcam|ndi|teams|zoom|broadcast|elgato/i;
+  const PC_WEBCAM_RE = /integrated|built-in|internal|laptop|webcam|hd camera|hd webcam|usb|facetime|brio|logitech|c920|c922|c930|lifecam|chicony|realtek|uvc|front|hp |lenovo|asus|dell|surface|acer|sunplus|azurewave|quanta|liteon|bison/i;
+  const CAM_STORAGE_KEY = 'airLuthierCameraId';
+
+  function scoreCameraDevice(device) {
+    const label = (device && device.label ? device.label : '').trim();
+    if (!label) return 0;
+    let score = 0;
+    if (PHONE_OR_VIRTUAL_RE.test(label)) score -= 100;
+    if (PC_WEBCAM_RE.test(label)) score += 40;
+    if (/hd|1080|720|wide/i.test(label)) score += 5;
+    if (/ir camera|infrared|depth/i.test(label)) score -= 80;
+    return score;
+  }
+
+  function isPhoneOrVirtual(label) {
+    return PHONE_OR_VIRTUAL_RE.test(label || '');
+  }
+
   class HandTracker {
     constructor(videoEl) {
       this.video = videoEl;
@@ -129,31 +148,144 @@
       this.lastVideoTime = -1;
       this.slots = [new HandSlot(0), new HandSlot(1)];
       this.onStatus = () => {};
+      this.onDevicesChanged = () => {};
+      this.hasCamera = false;
+      this.devices = [];
+      this.currentDeviceId = '';
+      this.currentLabel = '';
+      try {
+        this.preferredDeviceId = localStorage.getItem(CAM_STORAGE_KEY) || '';
+      } catch {
+        this.preferredDeviceId = '';
+      }
+    }
+
+    async listVideoDevices() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+        return [];
+      }
+      const all = await navigator.mediaDevices.enumerateDevices();
+      this.devices = all.filter((d) => d.kind === 'videoinput');
+      this.onDevicesChanged(this.devices, this.currentDeviceId);
+      return this.devices;
+    }
+
+    pickBestPcCamera(devices, allowSaved = true) {
+      if (!devices || devices.length === 0) return null;
+      if (allowSaved && this.preferredDeviceId) {
+        const saved = devices.find((d) => d.deviceId === this.preferredDeviceId);
+        if (saved) return saved;
+      }
+      const hasLabels = devices.some((d) => d.label && d.label.trim().length > 0);
+      if (!hasLabels) return null;
+
+      let best = devices[0];
+      let bestScore = scoreCameraDevice(best);
+      for (let i = 1; i < devices.length; i++) {
+        const sc = scoreCameraDevice(devices[i]);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = devices[i];
+        }
+      }
+      return best;
+    }
+
+    async openStream(deviceId) {
+      const base = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      if (deviceId) {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            video: { ...base, deviceId: { exact: deviceId } },
+            audio: false
+          });
+        } catch (exactErr) {
+          console.warn('Exact deviceId failed, retrying with ideal:', exactErr);
+          return await navigator.mediaDevices.getUserMedia({
+            video: { ...base, deviceId: { ideal: deviceId } },
+            audio: false
+          });
+        }
+      }
+      return await navigator.mediaDevices.getUserMedia({
+        video: { ...base, facingMode: 'user' },
+        audio: false
+      });
+    }
+
+    stopStreamOnly() {
+      if (this.stream) {
+        for (const track of this.stream.getTracks()) track.stop();
+        this.stream = null;
+      }
+      if (this.video) {
+        this.video.srcObject = null;
+      }
       this.hasCamera = false;
     }
 
-    async start(canvasWidth, canvasHeight) {
-      if (this.running || this.loading) return true;
+    async acquirePcStream(explicitDeviceId) {
+      // 1. Check devices first in case labels are already granted
+      let devices = await this.listVideoDevices();
+      let target = null;
+      if (explicitDeviceId) {
+        target = devices.find((d) => d.deviceId === explicitDeviceId) || { deviceId: explicitDeviceId, label: '' };
+      } else {
+        target = this.pickBestPcCamera(devices, true);
+      }
+
+      let stream = await this.openStream(target ? target.deviceId : '');
+
+      // 2. Now that permission is granted, refresh labels to avoid Phone Link / virtual cameras
+      devices = await this.listVideoDevices();
+      const activeTrack = stream.getVideoTracks()[0];
+      const activeSettings = activeTrack && activeTrack.getSettings ? activeTrack.getSettings() : {};
+      let activeId = activeSettings.deviceId || (target ? target.deviceId : '');
+      let activeLabel =
+        (activeTrack && activeTrack.label) ||
+        (devices.find((d) => d.deviceId === activeId) || {}).label ||
+        '';
+
+      if (!explicitDeviceId && isPhoneOrVirtual(activeLabel) && devices.length > 1) {
+        const pcCam = this.pickBestPcCamera(devices, false);
+        if (pcCam && pcCam.deviceId && pcCam.deviceId !== activeId && !isPhoneOrVirtual(pcCam.label)) {
+          // Stop the phone/virtual camera immediately and switch to the real PC webcam!
+          for (const t of stream.getTracks()) t.stop();
+          stream = await this.openStream(pcCam.deviceId);
+          const nextTrack = stream.getVideoTracks()[0];
+          const nextSettings = nextTrack && nextTrack.getSettings ? nextTrack.getSettings() : {};
+          activeId = nextSettings.deviceId || pcCam.deviceId;
+          activeLabel = (nextTrack && nextTrack.label) || pcCam.label || '';
+        }
+      }
+
+      this.currentDeviceId = activeId;
+      this.currentLabel = activeLabel;
+      this.onDevicesChanged(this.devices, this.currentDeviceId);
+      return stream;
+    }
+
+    async start(canvasWidth, canvasHeight, explicitDeviceId) {
+      if ((this.running && !explicitDeviceId) || this.loading) return true;
       this.loading = true;
-      this.onStatus('loading', 'Starting Camera…');
+      this.onStatus('loading', 'Starting PC Camera…');
 
       try {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           throw new Error('Webcam unavailable (requires HTTPS or localhost).');
         }
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            facingMode: 'user'
-          },
-          audio: false
-        });
+        this.stopStreamOnly();
+        const stream = await this.acquirePcStream(explicitDeviceId);
         this.stream = stream;
         this.video.srcObject = stream;
         await this.video.play();
         this.hasCamera = true;
+
+        if (explicitDeviceId) {
+          this.preferredDeviceId = this.currentDeviceId;
+          try { localStorage.setItem(CAM_STORAGE_KEY, this.currentDeviceId); } catch {}
+        }
 
         this.onStatus('loading', 'Loading Hand Model…');
 
@@ -193,7 +325,7 @@
         this.running = true;
         this.loading = false;
         this.lastVideoTime = -1;
-        this.onStatus('live', 'Hand Tracking Live');
+        this.onStatus('live', 'Hand Tracking Live', this.currentLabel);
         return true;
       } catch (err) {
         const hadCamera = this.hasCamera;
@@ -215,16 +347,20 @@
       }
     }
 
+    async switchCamera(deviceId, canvasWidth, canvasHeight) {
+      this.preferredDeviceId = deviceId || '';
+      try {
+        if (deviceId) localStorage.setItem(CAM_STORAGE_KEY, deviceId);
+        else localStorage.removeItem(CAM_STORAGE_KEY);
+      } catch {}
+      this.running = false;
+      for (const s of this.slots) s.reset();
+      return await this.start(canvasWidth, canvasHeight, deviceId);
+    }
+
     stop() {
       this.running = false;
-      this.hasCamera = false;
-      if (this.stream) {
-        for (const track of this.stream.getTracks()) track.stop();
-        this.stream = null;
-      }
-      if (this.video) {
-        this.video.srcObject = null;
-      }
+      this.stopStreamOnly();
       for (const s of this.slots) s.reset();
       this.onStatus('off', 'Enable Camera');
     }
