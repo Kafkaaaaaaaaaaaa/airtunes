@@ -75,9 +75,18 @@
       // 5. Fine horizontal air-grid ticks (ultra faint reference so pulling strings feels spatial)
       this.drawStageGuides(ctx, w, h, state);
 
-      // 6. Empty canvas gentle guidance when all strings are cleared
-      if (state.strings.length === 0 && (!state.pullPreviews || state.pullPreviews.length === 0)) {
+      // 6. Empty canvas gentle guidance when all strings are cleared & no anchor placed yet
+      if (
+        state.strings.length === 0 &&
+        !state.pendingAnchor &&
+        (!state.pullPreviews || state.pullPreviews.length === 0)
+      ) {
         this.drawEmptyHint(ctx, w, h, nowSec, state.cameraLive);
+      }
+
+      // 6b. Floating Anchor Point #1 when placing a two-point string in air
+      if (state.pendingAnchor) {
+        this.drawPendingAnchor(ctx, state.pendingAnchor, nowSec);
       }
 
       // 7. Harmonic ripples (behind strings)
@@ -218,18 +227,79 @@
       }
 
       ctx.textAlign = 'center';
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.62)';
-      ctx.font = '500 14px "Space Grotesk", sans-serif';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+      ctx.font = '500 15px "Space Grotesk", sans-serif';
       ctx.fillText(
         cameraLive
-          ? 'Pinch empty air & pull to create your first thin string'
-          : 'Click & drag anywhere to pull out a thin string in air',
+          ? 'Pinch two points in air to pull out a thin string'
+          : 'Click two points (or drag) to pull out a thin string',
         cx,
         cy + 34
       );
       ctx.font = '400 11.5px "JetBrains Mono", monospace';
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.36)';
-      ctx.fillText('Shorter strings ring higher · Longer strings ring deeper', cx, cy + 56);
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.45)';
+      ctx.fillText(
+        cameraLive
+          ? 'Both hands together · pinch & drag · or pinch point A → point B'
+          : 'Shorter strings ring higher · Longer strings ring deeper',
+        cx,
+        cy + 56
+      );
+      ctx.restore();
+    }
+
+    drawPendingAnchor(ctx, pending, nowSec) {
+      const { a, target, midi, valid } = pending;
+      const pulse = 0.5 + 0.5 * Math.sin(nowSec * 5.2);
+      const { glowRgb } = noteColor(midi || 55);
+
+      ctx.save();
+      if (target) {
+        ctx.setLineDash([4, 6]);
+        ctx.strokeStyle = valid ? `rgba(${glowRgb}, 0.62)` : 'rgba(226, 232, 240, 0.28)';
+        ctx.lineWidth = valid ? 1.4 : 1.0;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(target.x, target.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (valid) {
+          const mx = (a.x + target.x) * 0.5;
+          const my = (a.y + target.y) * 0.5;
+          this.drawPill(
+            ctx,
+            mx,
+            my - 22,
+            `${midiToName(midi)} · ${Math.round(midiToFreq(midi))} Hz · pinch to lock`,
+            `rgba(${glowRgb}, 0.9)`
+          );
+        }
+      }
+
+      // Pulsing golden Anchor Pin #1
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, 12 + pulse * 6, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(240, 201, 135, ${(0.28 + 0.3 * (1 - pulse)).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#0c1018';
+      ctx.fill();
+      ctx.strokeStyle = '#f5d79b';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff9ed';
+      ctx.fill();
+
+      if (!target || !valid) {
+        this.drawPill(ctx, a.x, a.y - 24, 'Point A set · pinch Point B', 'rgba(240, 201, 135, 0.85)');
+      }
       ctx.restore();
     }
 
