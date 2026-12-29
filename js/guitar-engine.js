@@ -778,6 +778,55 @@
       osc.stop(now + 0.15);
     }
 
+    stopAll() {
+      if (this.useWorklet && this.workletNode) {
+        this.workletNode.port.postMessage({ type: 'stopAll' });
+      }
+    }
+
+    // Soft airy percussive chord whoosh when clapping hands together to clear the screen
+    playClapClear() {
+      if (!this.ctx) return;
+      this.ensureReady();
+      const now = this.ctx.currentTime;
+
+      // Soft wooden body thump
+      const osc = this.ctx.createOscillator();
+      const og = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(165, now);
+      osc.frequency.exponentialRampToValueAtTime(58, now + 0.16);
+      og.gain.setValueAtTime(0.0001, now);
+      og.gain.linearRampToValueAtTime(0.22, now + 0.006);
+      og.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+      osc.connect(og);
+      og.connect(this.voiceGain);
+      osc.start(now);
+      osc.stop(now + 0.26);
+
+      // Filtered airy shimmer sweep
+      const len = Math.floor(this.ctx.sampleRate * 0.22);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.1);
+      }
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buf;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1400, now);
+      bp.frequency.exponentialRampToValueAtTime(340, now + 0.2);
+      bp.Q.value = 1.2;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.24, now);
+      ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+      noise.connect(bp);
+      bp.connect(ng);
+      ng.connect(this.voiceGain);
+      noise.start(now);
+    }
+
     playFallbackPluck(baseFreq, startFreq, velocity, pickPos, pan, decaySec, preset) {
       const sr = this.ctx.sampleRate;
       const dur = Math.min(3.5, decaySec);
