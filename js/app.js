@@ -2,7 +2,7 @@
   'use strict';
 
   const { Theory, GuitarEngine, HandTracker, StageRenderer, STRUM_TIPS } = window.AirGuitar;
-  const { midiToName, lengthToMidi, buildPresetStrings, detectChord, noteColor } = Theory;
+  const { midiToName, lengthToMidi, buildScaleMidiList, buildPresetStrings, detectChord, noteColor } = Theory;
 
   // ── Geometry helpers ────────────────────────────────────────────────────────
   function dist(a, b) {
@@ -106,7 +106,20 @@
   const ripples = [];
   const floatLabels = [];
   const fingerTrails = new Map();
+  const waveTrails = new Map();
+  const waveStates = new Map(); // actorId -> { lastPos, lastTime, lastMidi, lastNoteAt, distSinceNote }
+  const ghostFilaments = [];
   let strumTrail = [];
+
+  // Clap-to-clear detector state (works in ANY mode when both hands are tracked)
+  const clapState = {
+    prevRatio: 2.5,
+    maxRecentRatio: 0,
+    maxRecentAt: 0,
+    lastClapAt: 0
+  };
+  let clapCue = null;
+  let lastWaveChordMidis = [];
 
   // Interaction state
   const fingerLastPos = new Map(); // key: `${slotId}:${tipIdx}` -> {x,y}
@@ -221,12 +234,17 @@
       el.classList.toggle('active', el.dataset.mode === nextMode);
     });
     const labels = {
-      hybrid: 'Hybrid — open hand plucks · pinch pulls new or bends existing strings',
+      hybrid: 'Hybrid — open hand plucks · pinch two points to pull strings · clap to clear',
+      wave: 'Wave mode — wave hands in air to weave melodies · clap hands to clear screen',
       pluck: 'Pluck mode — swipe or drag freely across strings to strum',
-      pull: 'Pull New — drag or pinch empty air to stretch thin new strings',
+      pull: 'Pull New — pinch two points in air to stretch thin new strings',
       erase: 'Cut mode — swipe or click any string to snap & remove it'
     };
-    showHint(labels[nextMode] || nextMode);
+    if (nextMode !== 'wave') {
+      waveTrails.clear();
+      waveStates.clear();
+    }
+    showHint(labels[nextMode] || nextMode, 3200);
   }
 
   // ── Visual FX Emitters ──────────────────────────────────────────────────────
@@ -437,6 +455,218 @@
     return best;
   }
 
+  // ── Wave Melody Mode + Clap-to-Clear ────────────────────────────────────────
+  function clearScreenFromClap(cx, cy) {
+    if (strings.length > 0) snapshotUndo();
+    strings = [];
+    handActions.clear();
+    dualPull = null;
+    pendingAnchor = null;
+    mouseAction = null;
+    fingerTrails.clear();
+    waveTrails.clear();
+    waveStates.clear();
+    ghostFilaments.length = 0;
+    particles.length = 0;
+    floatLabels.length = 0;
+    ripples.length = 0;
+    strumTrail = [];
+    lastWaveChordMidis = [];
+    updateStringCount();
+
+    audio.stopAll();
+    audio.playClapClear();
+
+    // Clean single expanding shockwave ring right between your clapped hands
+    ripples.push({
+      x: cx,
+      y: cy,
+      r0: 12,
+      dr: Math.max(viewportW, viewportH) * 0.42,
+      life: 0.65,
+      age: 0,
+      alpha: 0.72,
+      rgb: '255, 232, 178'
+    });
+    for (let i = 0; i < 20; i++) {
+      const ang = (i / 20) * Math.PI * 2;
+      const spd = 90 + Math.random() * 140;
+      particles.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 1.8 + Math.random() * 1.8,
+        life: 0.45 + Math.random() * 0.2,
+        age: 0,
+        alpha: 0.9,
+        rgb: i % 2 === 0 ? '255, 248, 224' : '240, 201, 135'
+      });
+    }
+
+    noteReadout.textContent = 'Ready';
+    chordReadout.hidden = true;
+    document.querySelectorAll('[data-preset]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.preset === 'clear');
+    });
+    showHint('Clap! Screen cleared', 2200);
+  }
+
+  function detectClap(hands, nowMs) {
+    clapCue = null;
+    if (hands.length < 2) {
+      clapState.prevRatio = 2.5;
+      return false;
+    }
+
+    const h0 = hands[0];
+    const h1 = hands[1];
+    const palm0 = {
+      x: (h0.landmarks[0].x + h0.landmarks[9].x) * 0.5,
+      y: (h0.landmarks[0].y + h0.landmarks[9].y) * 0.5
+    };
+    const palm1 = {
+      x: (h1.landmarks[0].x + h1.landmarks[9].x) * 0.5,
+      y: (h1.landmarks[0].y + h1.landmarks[9].y) * 0.5
+    };
+    const scale0 = Math.max(22, dist(h0.landmarks[0], h0.landmarks[9]));
+    const scale1 = Math.max(22, dist(h1.landmarks[0], h1.landmarks[9]));
+    const avgScale = (scale0 + scale1) * 0.5;
+    const ratio = dist(palm0, palm1) / avgScale;
+    const midX = (palm0.x + palm1.x) * 0.5;
+    const midY = (palm0.y + palm1.y) * 0.5;
+
+    if (ratio >= 1.45) {
+      clapState.maxRecentRatio = Math.max(ratio, clapState.maxRecentRatio);
+      clapState.maxRecentAt = nowMs;
+    }
+
+    const deltaRatio = ratio - clapState.prevRatio;
+    clapState.prevRatio = ratio;
+
+    // Show subtle magnetic cue when palms approach closely (but not while dual-pulling!)
+    if (!dualPull && ratio < 1.32 && ratio > 0.78 && nowMs - clapState.maxRecentAt < 900) {
+      clapCue = {
+        x: midX,
+        y: midY,
+        strength: Math.max(0, Math.min(1, (1.32 - ratio) / 0.54))
+      };
+    }
+
+    const wasWideRecently = nowMs - clapState.maxRecentAt < 900 && clapState.maxRecentRatio >= 1.45;
+    const closingFast = deltaRatio < -0.14;
+    const cooldownOk = nowMs - clapState.lastClapAt > 1150;
+
+    if (!dualPull && cooldownOk && (ratio < 0.84 || (ratio < 1.05 && closingFast)) && wasWideRecently) {
+      clapState.lastClapAt = nowMs;
+      clapState.maxRecentRatio = 0;
+      clapCue = null;
+      clearScreenFromClap(midX, midY);
+      return true;
+    }
+    return false;
+  }
+
+  function processWaveActor(actorId, pos, nowMs) {
+    const scaleNotes = buildScaleMidiList(scaleKey, 43, 81);
+    const normY = Math.max(0, Math.min(1, 1 - (pos.y - viewportH * 0.11) / Math.max(120, viewportH * 0.76)));
+    const noteIdx = Math.max(0, Math.min(scaleNotes.length - 1, Math.round(normY * (scaleNotes.length - 1))));
+    const midi = scaleNotes[noteIdx];
+    const { glowRgb } = noteColor(midi);
+
+    let ws = waveStates.get(actorId);
+    if (!ws) {
+      ws = { lastPos: { x: pos.x, y: pos.y }, lastTime: nowMs, lastMidi: midi, lastNoteAt: 0, distSinceNote: 0 };
+      waveStates.set(actorId, ws);
+      waveTrails.set(actorId, [{ x: pos.x, y: pos.y, rgb: glowRgb }]);
+      return;
+    }
+
+    const dtSec = Math.max(0.008, (nowMs - ws.lastTime) / 1000);
+    const step = dist(pos, ws.lastPos);
+    const speed = step / dtSec;
+    ws.distSinceNote += step;
+    ws.lastPos = { x: pos.x, y: pos.y };
+    ws.lastTime = nowMs;
+
+    let trail = waveTrails.get(actorId);
+    if (!trail) {
+      trail = [];
+      waveTrails.set(actorId, trail);
+    }
+    trail.push({ x: pos.x, y: pos.y, rgb: glowRgb });
+    if (trail.length > 22) trail.shift();
+
+    const elapsed = nowMs - ws.lastNoteAt;
+    const noteChanged = midi !== ws.lastMidi && speed > 115 && elapsed >= 95;
+    const rhythmicPulse = ws.distSinceNote >= 112 && speed > 155 && elapsed >= 175;
+
+    if (noteChanged || rhythmicPulse) {
+      audio.ensureReady();
+      if (!audio.initialized) audio.init().catch(() => {});
+      const normX = Math.max(0, Math.min(1, pos.x / Math.max(1, viewportW)));
+      const pan = (normX - 0.5) * 1.24;
+      const pickPos = 0.38 - normX * 0.28; // warm woody left -> crisp bright right
+      const velocity = Math.max(0.28, Math.min(1.02, 0.26 + speed / 1200));
+
+      audio.pluck(`wave-${actorId}-${noteIdx}`, midi, { velocity, pickPos, pan });
+
+      ws.lastMidi = midi;
+      ws.lastNoteAt = nowMs;
+      ws.distSinceNote = 0;
+
+      // Delicate phantom guitar filament flash + ripple + sparks
+      ghostFilaments.push({
+        x: pos.x,
+        y: pos.y,
+        rgb: glowRgb,
+        life: 0.44,
+        age: 0,
+        phase: Math.random() * Math.PI * 2,
+        scale: 0.75 + velocity * 0.65
+      });
+      ripples.push({
+        x: pos.x,
+        y: pos.y,
+        r0: 5,
+        dr: 26 + velocity * 34,
+        life: 0.46,
+        age: 0,
+        alpha: 0.42,
+        rgb: glowRgb
+      });
+      floatLabels.push({
+        x: pos.x,
+        y: pos.y - 16,
+        vy: -26,
+        text: midiToName(midi),
+        life: 0.68,
+        age: 0,
+        rgb: glowRgb
+      });
+      for (let i = 0; i < 6; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 25 + Math.random() * 65;
+        particles.push({
+          x: pos.x,
+          y: pos.y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          size: 1.4 + Math.random() * 1.6,
+          life: 0.38 + Math.random() * 0.24,
+          age: 0,
+          alpha: 0.85,
+          rgb: i % 2 === 0 ? '255, 248, 228' : glowRgb
+        });
+      }
+
+      lastNoteText = midiToName(midi);
+      lastNoteAt = nowMs;
+      noteReadout.textContent = lastNoteText;
+      lastWaveChordMidis.push({ midi, at: nowMs });
+    }
+  }
+
   // ── Hand Tracking Gesture Engine ────────────────────────────────────────────
   function processHands(hands, nowMs) {
     const diag = Math.hypot(viewportW, viewportH);
@@ -444,6 +674,30 @@
     let tensionMidi = 55;
     let tensionIntensity = 0;
     const pullPreviews = [];
+
+    // Clap both hands together in ANY mode to clear the screen!
+    if (detectClap(hands, nowMs)) {
+      return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+    }
+
+    // Wave Melody Mode: simply wave open hands in air to create lush melodies!
+    if (mode === 'wave') {
+      const seenActors = new Set();
+      for (const hand of hands) {
+        const actorId = `h${hand.slotId}`;
+        seenActors.add(actorId);
+        // Use index fingertip (slightly smoothed) for airy melody control
+        const tip = hand.landmarks[8];
+        processWaveActor(actorId, tip, nowMs);
+      }
+      for (const key of [...waveTrails.keys()]) {
+        if (key.startsWith('h') && !seenActors.has(key)) {
+          waveTrails.delete(key);
+          waveStates.delete(key);
+        }
+      }
+      return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+    }
 
     // Update trails
     for (const hand of hands) {
@@ -737,6 +991,13 @@
     const pt = getCanvasPos(e);
     const diag = Math.hypot(viewportW, viewportH);
 
+    // Wave mode: click/drag to weave melodies with mouse/touch
+    if (mode === 'wave') {
+      mouseAction = { type: 'wave' };
+      processWaveActor('mouse', pt, performance.now());
+      return;
+    }
+
     // Shift+Drag or Right-Click = instant Strum sweep in ANY mode
     if (e.shiftKey || e.button === 2 || mode === 'pluck') {
       mouseAction = { type: 'strum', prev: pt };
@@ -808,10 +1069,20 @@
 
     // Update hover state when idle
     if (!mouseAction) {
+      if (mode === 'wave') {
+        // Gentle air-wave melodies just by moving pointer inside stage
+        processWaveActor('mouse', pt, performance.now());
+        return;
+      }
       const peg = findNearestPeg(pt, 22);
       hoveredPeg = peg ? { stringId: peg.stringId, end: peg.end } : null;
       const str = findNearestString(pt, 20);
       hoveredStringId = str ? str.string.id : null;
+      return;
+    }
+
+    if (mouseAction.type === 'wave') {
+      processWaveActor('mouse', pt, performance.now());
       return;
     }
 
@@ -929,6 +1200,7 @@
     if (k === '2') { setMode('pluck'); return; }
     if (k === '3') { setMode('pull'); return; }
     if (k === '4') { setMode('erase'); return; }
+    if (k === '5') { setMode('wave'); return; }
     if (k === 'm') { toggleMute(); return; }
     if (k === 'f') { toggleFullscreen(); return; }
 
@@ -1263,12 +1535,23 @@
       else l.y += l.vy * dt;
     }
 
+    for (let i = ghostFilaments.length - 1; i >= 0; i--) {
+      const g = ghostFilaments[i];
+      g.age += dt;
+      if (g.age >= g.life) ghostFilaments.splice(i, 1);
+    }
+
+    // Prune wave chord history older than 1.6s
+    if (lastWaveChordMidis.length > 0) {
+      lastWaveChordMidis = lastWaveChordMidis.filter((item) => nowMs - item.at < 1600);
+    }
+
     // 5. Chord recognition readout
     if (nowMs - lastChordUpdate > 140) {
       lastChordUpdate = nowMs;
-      const ringingMidis = strings
-        .filter((s) => s.energy > 0.14)
-        .map((s) => s.baseMidi + (s.fretOffset || 0));
+      const ringingMidis = mode === 'wave'
+        ? lastWaveChordMidis.map((item) => item.midi)
+        : strings.filter((s) => s.energy > 0.14).map((s) => s.baseMidi + (s.fretOffset || 0));
       const chord = detectChord(ringingMidis);
       if (chord) {
         chordReadout.textContent = chord;
@@ -1305,6 +1588,9 @@
         hands,
         pullPreviews,
         pendingAnchor: pendingAnchorRender,
+        waveTrails,
+        ghostFilaments,
+        clapCue,
         ripples,
         particles,
         floatLabels,
