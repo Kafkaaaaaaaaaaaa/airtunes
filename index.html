@@ -160,7 +160,7 @@
         </label>
       </div>
       <div class="drawer-footer">
-        <span class="shortcut-line"><kbd>1-5</kbd> Mode</span>
+        <span class="shortcut-line"><kbd>1-6</kbd> Mode</span>
         <span class="shortcut-line"><kbd>Clap</kbd> Clear</span>
         <span class="shortcut-line"><kbd>Space</kbd> Strum</span>
         <span class="shortcut-line"><kbd>A–K</kbd> Pluck</span>
@@ -172,8 +172,9 @@
     <!-- Bottom floating dock -->
     <nav class="dock" aria-label="Instrument controls">
       <div class="dock-section" role="group" aria-label="Gesture mode">
-        <button class="dock-pill active" data-mode="hybrid" type="button" title="Air: Open hand plucks, Pinch pulls new or bends existing strings. Clap hands to clear screen.">Hybrid</button>
-        <button class="dock-pill" data-mode="wave" type="button" title="Wave hands in empty air to make melodies (key 5). Clap hands together to clear screen!">Wave</button>
+        <button class="dock-pill active" data-mode="hybrid" type="button" title="Air: Open hand plucks, Pinch two points to pull strings. Clap hands to clear screen.">Hybrid</button>
+        <button class="dock-pill" data-mode="orchestra" type="button" title="Orchestra mode — wave fingers to conduct violins, harp, brass &amp; cellos (key 6). Fist to hush, clap to clear!">Orchestra</button>
+        <button class="dock-pill" data-mode="wave" type="button" title="Wave hands in empty air to make guitar melodies (key 5). Clap hands to clear!">Wave</button>
         <button class="dock-pill" data-mode="pluck" type="button" title="Swipe or drag across strings to strum & pluck (key 2)">Pluck</button>
         <button class="dock-pill" data-mode="pull" type="button" title="Pull out brand-new thin strings anywhere in air (key 3)">Pull New</button>
         <button class="dock-pill" data-mode="erase" type="button" title="Swipe or click strings to cut and remove them (key 4)">Cut</button>
@@ -268,7 +269,7 @@
           </button>
         </div>
         <p class="welcome-note">
-          Try <strong>Wave</strong> mode to weave melodies just by moving your hands, or <strong>clap both hands together</strong> anytime to clear the screen. Presets are in the bottom dock.
+          Try <strong>Orchestra</strong> mode to conduct violins, harp &amp; cellos by waving your fingers, <strong>Wave</strong> for guitar melodies, or <strong>clap both hands</strong> anytime to clear the screen.
         </p>
       </div>
     </div>
@@ -277,6 +278,7 @@
   <!-- Scripts (classic order so the app works both on localhost and directly via file://) -->
   <script src="js/theory.js"></script>
   <script src="js/guitar-engine.js"></script>
+  <script src="js/orchestra-engine.js"></script>
   <script src="js/hand-tracker.js"></script>
   <script src="js/renderer.js"></script>
   <script src="js/app.js"></script>
