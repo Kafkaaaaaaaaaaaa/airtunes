@@ -50,6 +50,7 @@
   const btnStartCam = document.getElementById('btn-start-camera');
   const btnStartMouse = document.getElementById('btn-start-mouse');
   const btnCamera = document.getElementById('btn-camera');
+  const btnCameraSwitch = document.getElementById('btn-camera-switch');
   const cameraDot = document.getElementById('camera-dot');
   const cameraLabel = document.getElementById('camera-label');
   const btnStrumAll = document.getElementById('btn-strum-all');
@@ -66,6 +67,7 @@
   const stringCountEl = document.getElementById('string-count');
   const hintBanner = document.getElementById('hint-banner');
 
+  const selectCamera = document.getElementById('select-camera');
   const selectScale = document.getElementById('select-scale');
   const rangeVolume = document.getElementById('range-volume');
   const outVolume = document.getElementById('out-volume');
@@ -887,16 +889,47 @@
   });
 
   // ── UI Wiring ───────────────────────────────────────────────────────────────
-  function updateCameraStatus(status, text) {
+  function updateCameraStatus(status, text, deviceLabel) {
     cameraDot.className = 'status-dot';
     if (status === 'loading') cameraDot.classList.add('loading');
     else if (status === 'live') cameraDot.classList.add('live');
     else if (status === 'error') cameraDot.classList.add('error');
     btnCamera.classList.toggle('active', status === 'live');
     cameraLabel.textContent = text;
+    if (deviceLabel) {
+      btnCamera.title = `Active camera: ${deviceLabel} (click to stop)`;
+    } else {
+      btnCamera.title = 'Toggle PC webcam hand tracking';
+    }
+  }
+
+  function populateCameraDropdown(devices, activeDeviceId) {
+    selectCamera.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = 'Auto (Prefer PC Webcam)';
+    selectCamera.appendChild(autoOpt);
+
+    devices.forEach((dev, idx) => {
+      const opt = document.createElement('option');
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || `Camera ${idx + 1}`;
+      selectCamera.appendChild(opt);
+    });
+
+    if (activeDeviceId && devices.some((d) => d.deviceId === activeDeviceId)) {
+      selectCamera.value = activeDeviceId;
+    } else if (tracker.preferredDeviceId && devices.some((d) => d.deviceId === tracker.preferredDeviceId)) {
+      selectCamera.value = tracker.preferredDeviceId;
+    } else {
+      selectCamera.value = '';
+    }
+
+    btnCameraSwitch.hidden = devices.length < 2;
   }
 
   tracker.onStatus = updateCameraStatus;
+  tracker.onDevicesChanged = populateCameraDropdown;
 
   async function startExperience(useCamera) {
     welcomeEl.classList.add('hidden');
@@ -909,7 +942,8 @@
     if (useCamera) {
       const ok = await tracker.start(viewportW, viewportH);
       if (ok) {
-        showHint('Show your hands! Open hand plucks · Pinch empty air to pull out strings');
+        const camName = tracker.currentLabel ? ` (${tracker.currentLabel})` : '';
+        showHint(`Live${camName} · Open hand plucks · Pinch air to pull strings`, 3600);
       } else {
         showHint('Mouse / Touch ready — drag empty air to pull strings, Shift+drag to strum');
       }
@@ -927,7 +961,34 @@
       tracker.stop();
       showHint('Camera stopped — mouse / touch active');
     } else {
-      await tracker.start(viewportW, viewportH);
+      const ok = await tracker.start(viewportW, viewportH);
+      if (ok && tracker.currentLabel) {
+        showHint(`Using camera: ${tracker.currentLabel}`, 3200);
+      }
+    }
+  });
+
+  btnCameraSwitch.addEventListener('click', async () => {
+    await audio.init().catch(() => {});
+    const devices = await tracker.listVideoDevices();
+    if (devices.length < 2) {
+      showHint('Only one camera detected');
+      return;
+    }
+    const curIdx = devices.findIndex((d) => d.deviceId === tracker.currentDeviceId);
+    const nextDev = devices[(curIdx + 1) % devices.length];
+    const ok = await tracker.switchCamera(nextDev.deviceId, viewportW, viewportH);
+    if (ok) {
+      showHint(`Switched camera to: ${nextDev.label || tracker.currentLabel || 'Camera'}`, 3400);
+    }
+  });
+
+  selectCamera.addEventListener('change', async () => {
+    await audio.init().catch(() => {});
+    const chosenId = selectCamera.value;
+    const ok = await tracker.switchCamera(chosenId, viewportW, viewportH);
+    if (ok && tracker.currentLabel) {
+      showHint(`Using camera: ${tracker.currentLabel}`, 3200);
     }
   });
 
@@ -978,6 +1039,7 @@
     studioDrawer.hidden = !open;
     btnStudio.classList.toggle('active', open);
     btnStudio.setAttribute('aria-expanded', String(open));
+    if (open) tracker.listVideoDevices().catch(() => {});
   }
   btnStudio.addEventListener('click', () => setDrawerOpen(studioDrawer.hidden));
   btnCloseDrawer.addEventListener('click', () => setDrawerOpen(false));
