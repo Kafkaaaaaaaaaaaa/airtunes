@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const { Theory, GuitarEngine, HandTracker, StageRenderer, STRUM_TIPS } = window.AirGuitar;
+  const { Theory, GuitarEngine, OrchestraEngine, HandTracker, StageRenderer, STRUM_TIPS } = window.AirGuitar;
   const { midiToName, lengthToMidi, buildScaleMidiList, buildPresetStrings, detectChord, noteColor } = Theory;
 
   // ── Geometry helpers ────────────────────────────────────────────────────────
@@ -86,6 +86,7 @@
 
   // ── Core Subsystems ─────────────────────────────────────────────────────────
   const audio = new GuitarEngine();
+  const orchestra = new OrchestraEngine();
   const tracker = new HandTracker(video);
   const renderer = new StageRenderer(canvas, video);
 
@@ -120,6 +121,8 @@
   };
   let clapCue = null;
   let lastWaveChordMidis = [];
+  const harpCooldowns = new Map();
+  let lastMouseOrch = { pos: null, time: 0, speed: 0 };
 
   // Interaction state
   const fingerLastPos = new Map(); // key: `${slotId}:${tipIdx}` -> {x,y}
@@ -235,16 +238,22 @@
     });
     const labels = {
       hybrid: 'Hybrid — open hand plucks · pinch two points to pull strings · clap to clear',
+      orchestra: 'Orchestra — wave fingers to play violins, harp, brass & cellos · fist to hush',
       wave: 'Wave mode — wave hands in air to weave melodies · clap hands to clear screen',
       pluck: 'Pluck mode — swipe or drag freely across strings to strum',
       pull: 'Pull New — pinch two points in air to stretch thin new strings',
       erase: 'Cut mode — swipe or click any string to snap & remove it'
     };
-    if (nextMode !== 'wave') {
+    if (nextMode !== 'wave' && nextMode !== 'orchestra') {
       waveTrails.clear();
       waveStates.clear();
     }
-    showHint(labels[nextMode] || nextMode, 3200);
+    if (nextMode === 'orchestra') {
+      audio.init().then(() => orchestra.init(audio.ctx)).catch(() => {});
+    } else {
+      orchestra.silence();
+    }
+    showHint(labels[nextMode] || nextMode, 3400);
   }
 
   // ── Visual FX Emitters ──────────────────────────────────────────────────────
@@ -475,6 +484,7 @@
     updateStringCount();
 
     audio.stopAll();
+    orchestra.silence();
     audio.playClapClear();
 
     // Clean single expanding shockwave ring right between your clapped hands
@@ -544,8 +554,14 @@
     const deltaRatio = ratio - clapState.prevRatio;
     clapState.prevRatio = ratio;
 
-    // Show subtle magnetic cue when palms approach closely (but not while dual-pulling!)
-    if (!dualPull && ratio < 1.32 && ratio > 0.78 && nowMs - clapState.maxRecentAt < 900) {
+    // Don't mistake clenched fists or dual-pinch string pulling for a clap!
+    const bothPinching = h0.isPinching && h1.isPinching;
+    const bothFists = h0.pose === 'FIST' && h1.pose === 'FIST';
+    const wasWideRecently = nowMs - clapState.maxRecentAt < 950 && clapState.maxRecentRatio >= 1.5;
+    const closingFast = deltaRatio < -0.12;
+    const cooldownOk = nowMs - clapState.lastClapAt > 1200;
+
+    if (!dualPull && !bothPinching && !bothFists && ratio < 1.32 && ratio > 0.78 && wasWideRecently) {
       clapCue = {
         x: midX,
         y: midY,
@@ -553,11 +569,7 @@
       };
     }
 
-    const wasWideRecently = nowMs - clapState.maxRecentAt < 900 && clapState.maxRecentRatio >= 1.45;
-    const closingFast = deltaRatio < -0.14;
-    const cooldownOk = nowMs - clapState.lastClapAt > 1150;
-
-    if (!dualPull && cooldownOk && (ratio < 0.84 || (ratio < 1.05 && closingFast)) && wasWideRecently) {
+    if (!dualPull && !bothPinching && !bothFists && cooldownOk && (ratio < 0.82 || (ratio < 1.02 && closingFast)) && wasWideRecently) {
       clapState.lastClapAt = nowMs;
       clapState.maxRecentRatio = 0;
       clapCue = null;
@@ -677,6 +689,159 @@
 
     // Clap both hands together in ANY mode to clear the screen!
     if (detectClap(hands, nowMs)) {
+      return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+    }
+
+    // Orchestra Conductor Mode: wave fingers to play Violins, Harp, French Horns, Cellos & Timpani!
+    if (mode === 'orchestra') {
+      if (!orchestra.initialized) {
+        orchestra.updateConductor({ active: false });
+        return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+      }
+
+      const { treble, bass } = orchestra.getScaleVoices();
+      const mapYToNote = (y, list) => {
+        const norm = Math.max(0, Math.min(1, 1 - (y - viewportH * 0.1) / Math.max(120, viewportH * 0.78)));
+        return list[Math.max(0, Math.min(list.length - 1, Math.round(norm * (list.length - 1))))];
+      };
+
+      const seenActors = new Set();
+      if (hands.length === 0) {
+        // Allow mouse conducting if no hands visible
+        const recentMouse = lastMouseOrch.pos && nowMs - lastMouseOrch.time < 420;
+        if (recentMouse) {
+          const p = lastMouseOrch.pos;
+          const leadMidi = mapYToNote(p.y, treble);
+          const bassIdx = Math.floor((p.x / Math.max(1, viewportW)) * bass.length);
+          const bassMidi = bass[Math.max(0, Math.min(bass.length - 1, bassIdx))];
+          const energy = Math.max(0.18, Math.min(0.95, 0.25 + lastMouseOrch.speed / 950));
+          orchestra.updateConductor({
+            active: true,
+            leadMidi,
+            leadEnergy: energy,
+            leadPan: (p.x / Math.max(1, viewportW) - 0.5) * 1.1,
+            bassMidi,
+            bassEnergy: energy * 0.78,
+            brassEnergy: Math.max(0, energy - 0.42) * 1.2,
+            openFactor: 0.7
+          });
+          noteReadout.textContent = midiToName(leadMidi);
+          lastNoteAt = nowMs;
+        } else {
+          orchestra.updateConductor({ active: false });
+        }
+        return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+      }
+
+      // Highest hand leads Violins; lowest/second hand steers Cellos & Bass
+      const sorted = [...hands].sort((a, b) => a.palmCenter.y - b.palmCenter.y);
+      const leadHand = sorted[0];
+      const bassHand = sorted.length > 1 ? sorted[1] : null;
+
+      const leadHushed = leadHand.pose === 'FIST';
+      const leadSpeed = leadHand.palmVelocity.speed;
+      const leadMidi = mapYToNote(leadHand.landmarks[8].y, treble);
+      const bassMidi = bassHand
+        ? mapYToNote(bassHand.palmCenter.y, bass)
+        : bass[Math.max(0, Math.min(bass.length - 1, Math.floor((leadHand.palmCenter.x / Math.max(1, viewportW)) * bass.length)))];
+
+      const leadEnergy = leadHushed
+        ? 0
+        : Math.max(0.12, Math.min(1.0, leadHand.openFactor * 0.62 + Math.min(0.45, leadSpeed / 820)));
+      const bassHushed = bassHand ? bassHand.pose === 'FIST' : leadHushed;
+      const bassEnergy = bassHushed
+        ? 0
+        : Math.max(0.15, Math.min(0.95, 0.22 + (bassHand ? bassHand.openFactor * 0.55 + Math.min(0.32, bassHand.palmVelocity.speed / 900) : leadEnergy * 0.62)));
+      const brassEnergy = leadHushed
+        ? 0
+        : Math.max(0, Math.min(1, (leadHand.openFactor - 0.48) * 1.25 + (leadSpeed > 320 ? (leadSpeed - 320) / 900 : 0)));
+
+      orchestra.updateConductor({
+        active: true,
+        leadMidi,
+        leadEnergy,
+        leadPan: (leadHand.palmCenter.x / Math.max(1, viewportW) - 0.5) * 1.2,
+        bassMidi,
+        bassEnergy,
+        brassEnergy,
+        openFactor: leadHand.openFactor
+      });
+
+      if (!leadHushed) {
+        noteReadout.textContent = midiToName(leadMidi);
+        lastNoteAt = nowMs;
+      }
+
+      // Per-finger fluttering -> Concert Harp / Celeste sparkles + flowing baton ribbons!
+      for (const hand of hands) {
+        const actorId = `h${hand.slotId}`;
+        seenActors.add(actorId);
+        const leadPt = hand.landmarks[8];
+        const { glowRgb } = noteColor(mapYToNote(leadPt.y, treble));
+        let trail = waveTrails.get(actorId);
+        if (!trail) {
+          trail = [];
+          waveTrails.set(actorId, trail);
+        }
+        trail.push({ x: leadPt.x, y: leadPt.y, rgb: glowRgb });
+        if (trail.length > 26) trail.shift();
+
+        if (hand.pose === 'FIST') continue;
+
+        // Individual finger waves ripple crystalline harp arpeggios!
+        for (let fi = 0; fi < STRUM_TIPS.length; fi++) {
+          const tipIdx = STRUM_TIPS[fi];
+          const spd = hand.tipSpeeds[tipIdx] || 0;
+          if (spd > 210) {
+            const key = `harp:${hand.slotId}:${tipIdx}`;
+            const lastAt = harpCooldowns.get(key) || 0;
+            if (nowMs - lastAt > 175) {
+              harpCooldowns.set(key, nowMs);
+              const tip = hand.landmarks[tipIdx];
+              const hMidi = mapYToNote(tip.y, treble);
+              const vel = Math.max(0.28, Math.min(0.95, spd / 850));
+              const pan = (tip.x / Math.max(1, viewportW) - 0.5) * 1.3;
+              orchestra.triggerHarp(hMidi, vel, pan);
+
+              const col = noteColor(hMidi).glowRgb;
+              ripples.push({ x: tip.x, y: tip.y, r0: 4, dr: 24 + vel * 26, life: 0.48, age: 0, alpha: 0.42, rgb: col });
+              for (let p = 0; p < 3; p++) {
+                particles.push({
+                  x: tip.x,
+                  y: tip.y,
+                  vx: (Math.random() - 0.5) * 55,
+                  vy: -18 - Math.random() * 35,
+                  size: 1.5 + Math.random() * 1.4,
+                  life: 0.55,
+                  age: 0,
+                  alpha: 0.85,
+                  rgb: p === 0 ? '255, 250, 232' : col
+                });
+              }
+            }
+          }
+        }
+
+        // Sharp downward conducting flick triggers deep resonant Timpani accent!
+        if (hand.palmVelocity.y > 700) {
+          orchestra.triggerTimpani(bassMidi, Math.min(1, hand.palmVelocity.y / 1150));
+          ripples.push({
+            x: hand.palmCenter.x,
+            y: hand.palmCenter.y,
+            r0: 10,
+            dr: 90,
+            life: 0.72,
+            age: 0,
+            alpha: 0.5,
+            rgb: '245, 166, 91'
+          });
+        }
+      }
+
+      for (const key of [...waveTrails.keys()]) {
+        if (key.startsWith('h') && !seenActors.has(key)) waveTrails.delete(key);
+      }
+
       return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
     }
 
@@ -991,6 +1156,19 @@
     const pt = getCanvasPos(e);
     const diag = Math.hypot(viewportW, viewportH);
 
+    // Orchestra mode: clicking triggers a resonant timpani swell + conducts smoothly
+    if (mode === 'orchestra') {
+      if (!orchestra.initialized) orchestra.init(audio.ctx).catch(() => {});
+      const { bass } = orchestra.getScaleVoices();
+      const bassIdx = Math.floor((pt.x / Math.max(1, viewportW)) * bass.length);
+      const bassMidi = bass[Math.max(0, Math.min(bass.length - 1, bassIdx))];
+      orchestra.triggerTimpani(bassMidi, 0.72);
+      ripples.push({ x: pt.x, y: pt.y, r0: 10, dr: 88, life: 0.7, age: 0, alpha: 0.55, rgb: '245, 166, 91' });
+      mouseAction = { type: 'orchestra' };
+      lastMouseOrch = { pos: pt, time: performance.now(), speed: 400 };
+      return;
+    }
+
     // Wave mode: click/drag to weave melodies with mouse/touch
     if (mode === 'wave') {
       mouseAction = { type: 'wave' };
@@ -1067,7 +1245,33 @@
     lastPointerPos = pt;
     const diag = Math.hypot(viewportW, viewportH);
 
-    // Update hover state when idle
+    // Update hover state when idle (or dragging in Orchestra/Wave mode)
+    if (mode === 'orchestra' && (!mouseAction || mouseAction.type === 'orchestra')) {
+      const nowMs = performance.now();
+      if (!audio.initialized) audio.init().then(() => orchestra.init(audio.ctx)).catch(() => {});
+      else if (!orchestra.initialized) orchestra.init(audio.ctx).catch(() => {});
+      const prev = lastMouseOrch.pos;
+      const dtSec = Math.max(0.01, (nowMs - lastMouseOrch.time) / 1000);
+      const spd = prev ? dist(pt, prev) / dtSec : 0;
+      lastMouseOrch = { pos: pt, time: nowMs, speed: spd * 0.4 + lastMouseOrch.speed * 0.6 };
+
+      const { treble } = orchestra.getScaleVoices();
+      const norm = Math.max(0, Math.min(1, 1 - (pt.y - viewportH * 0.1) / Math.max(120, viewportH * 0.78)));
+      const hMidi = treble[Math.max(0, Math.min(treble.length - 1, Math.round(norm * (treble.length - 1))))];
+      const col = noteColor(hMidi).glowRgb;
+      let trail = waveTrails.get('mouse');
+      if (!trail) { trail = []; waveTrails.set('mouse', trail); }
+      trail.push({ x: pt.x, y: pt.y, rgb: col });
+      if (trail.length > 26) trail.shift();
+
+      if (spd > 210 && nowMs - (harpCooldowns.get('m') || 0) > 150) {
+        harpCooldowns.set('m', nowMs);
+        orchestra.triggerHarp(hMidi, Math.min(0.85, spd / 950), (pt.x / Math.max(1, viewportW) - 0.5) * 1.2);
+        ripples.push({ x: pt.x, y: pt.y, r0: 4, dr: 24, life: 0.44, age: 0, alpha: 0.4, rgb: col });
+      }
+      return;
+    }
+
     if (!mouseAction) {
       if (mode === 'wave') {
         // Gentle air-wave melodies just by moving pointer inside stage
@@ -1201,6 +1405,7 @@
     if (k === '3') { setMode('pull'); return; }
     if (k === '4') { setMode('erase'); return; }
     if (k === '5') { setMode('wave'); return; }
+    if (k === '6') { setMode('orchestra'); return; }
     if (k === 'm') { toggleMute(); return; }
     if (k === 'f') { toggleFullscreen(); return; }
 
@@ -1328,6 +1533,7 @@
   function toggleMute() {
     const next = !audio.muted;
     audio.setMuted(next);
+    orchestra.setMuted(next);
     iconVolOn.hidden = next;
     iconVolOff.hidden = !next;
     showHint(next ? 'Audio muted' : 'Audio unmuted');
@@ -1373,18 +1579,21 @@
 
   selectScale.addEventListener('change', () => {
     scaleKey = selectScale.value;
+    orchestra.setScale(scaleKey);
     showHint(`Scale snap: ${selectScale.options[selectScale.selectedIndex].text}`);
   });
 
   rangeVolume.addEventListener('input', () => {
     const v = Number(rangeVolume.value);
     audio.setMasterVolume(v);
+    orchestra.setMasterVolume(v);
     outVolume.textContent = `${Math.round(v * 100)}%`;
   });
 
   rangeReverb.addEventListener('input', () => {
     const v = Number(rangeReverb.value);
     audio.setReverb(v);
+    orchestra.setReverb(v);
     outReverb.textContent = `${Math.round(v * 100)}%`;
   });
 
@@ -1590,6 +1799,7 @@
         pendingAnchor: pendingAnchorRender,
         waveTrails,
         ghostFilaments,
+        orchestraLevels: orchestra.levels,
         clapCue,
         ripples,
         particles,
@@ -1600,7 +1810,7 @@
         hoveredPeg,
         mode,
         cameraLive: tracker.running && tracker.hasCamera,
-        audioLevel: audio.getOutputLevel()
+        audioLevel: Math.max(audio.getOutputLevel(), orchestra.getOutputLevel())
       },
       nowSec,
       dt
