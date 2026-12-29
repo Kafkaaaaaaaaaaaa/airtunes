@@ -99,6 +99,18 @@
       this.pinchJustStarted = false;
       this.pinchJustEnded = false;
       this.centroid = { x: 0.5, y: 0.5 };
+      this.palmCenter = { x: 0, y: 0 };
+      this.prevPalmCenter = { x: 0, y: 0 };
+      this.palmSize = 60;
+      this.palmVelocity = { x: 0, y: 0, speed: 0 };
+      this.tipSpeeds = { 4: 0, 8: 0, 12: 0, 16: 0, 20: 0 };
+      this.extended = { thumb: false, index: false, middle: false, ring: false, pinky: false };
+      this.extendedCount = 0;
+      this.openFactor = 0;
+      this.pose = 'RELAXED'; // OPEN | POINT | PEACE | PINCH | FIST | RELAXED
+      this.candidatePose = 'RELAXED';
+      this.candidatePoseFrames = 0;
+      this.lastUpdateMs = 0;
     }
 
     reset() {
@@ -110,6 +122,15 @@
       this.pinchJustEnded = false;
       this.landmarks = [];
       this.prevLandmarks = [];
+      this.palmVelocity = { x: 0, y: 0, speed: 0 };
+      this.tipSpeeds = { 4: 0, 8: 0, 12: 0, 16: 0, 20: 0 };
+      this.extended = { thumb: false, index: false, middle: false, ring: false, pinky: false };
+      this.extendedCount = 0;
+      this.openFactor = 0;
+      this.pose = 'RELAXED';
+      this.candidatePose = 'RELAXED';
+      this.candidatePoseFrames = 0;
+      this.lastUpdateMs = 0;
       this.pinchRatioFilter.reset();
       for (const f of this.filters) {
         f.x.reset();
@@ -508,12 +529,55 @@
             slot.prevLandmarks = projected.map((p) => ({ x: p.x, y: p.y }));
           }
 
-          // Normalized pinch distance (distance between thumb tip #4 and index tip #8 / palm size)
+          // Normalized pinch distance + rotation-invariant palm/finger geometry
           const wrist = projected[0];
+          const indexMcp = projected[5];
           const middleMcp = projected[9];
           const thumbTip = projected[4];
           const indexTip = projected[8];
           const palmSize = Math.max(24, Math.hypot(wrist.x - middleMcp.x, wrist.y - middleMcp.y));
+          slot.palmSize = palmSize;
+
+          const dtFrame = slot.lastUpdateMs > 0 ? Math.max(0.012, Math.min(0.15, (nowMs - slot.lastUpdateMs) / 1000)) : 0.033;
+          slot.lastUpdateMs = nowMs;
+
+          const palmCx = (wrist.x + middleMcp.x) * 0.5;
+          const palmCy = (wrist.y + middleMcp.y) * 0.5;
+          if (wasActive) {
+            slot.prevPalmCenter = { x: slot.palmCenter.x, y: slot.palmCenter.y };
+            const vx = (palmCx - slot.prevPalmCenter.x) / dtFrame;
+            const vy = (palmCy - slot.prevPalmCenter.y) / dtFrame;
+            slot.palmVelocity.x = slot.palmVelocity.x * 0.55 + vx * 0.45;
+            slot.palmVelocity.y = slot.palmVelocity.y * 0.55 + vy * 0.45;
+            slot.palmVelocity.speed = Math.hypot(slot.palmVelocity.x, slot.palmVelocity.y);
+
+            for (const tipIdx of FINGERTIP_INDICES) {
+              const prevTip = slot.prevLandmarks[tipIdx];
+              const curTip = projected[tipIdx];
+              const spd = prevTip ? Math.hypot(curTip.x - prevTip.x, curTip.y - prevTip.y) / dtFrame : 0;
+              slot.tipSpeeds[tipIdx] = slot.tipSpeeds[tipIdx] * 0.45 + spd * 0.55;
+            }
+          } else {
+            slot.prevPalmCenter = { x: palmCx, y: palmCy };
+            slot.palmVelocity = { x: 0, y: 0, speed: 0 };
+            slot.tipSpeeds = { 4: 0, 8: 0, 12: 0, 16: 0, 20: 0 };
+          }
+          slot.palmCenter = { x: palmCx, y: palmCy };
+
+          // Rotation-invariant finger extension checks (tip-to-wrist vs PIP-to-wrist)
+          const wristDist = (idx) => Math.hypot(projected[idx].x - wrist.x, projected[idx].y - wrist.y);
+          const thumbExt = Math.hypot(thumbTip.x - indexMcp.x, thumbTip.y - indexMcp.y) > palmSize * 0.56;
+          const idxExt = wristDist(8) > wristDist(6) * 1.14;
+          const midExt = wristDist(12) > wristDist(10) * 1.14;
+          const ringExt = wristDist(16) > wristDist(14) * 1.12;
+          const pnkExt = wristDist(20) > wristDist(18) * 1.12;
+          slot.extended = { thumb: thumbExt, index: idxExt, middle: midExt, ring: ringExt, pinky: pnkExt };
+          slot.extendedCount = (idxExt ? 1 : 0) + (midExt ? 1 : 0) + (ringExt ? 1 : 0) + (pnkExt ? 1 : 0);
+
+          // Continuous hand openness [0 = tight fist .. 1 = wide splayed fingers]
+          const avgTipDist = (wristDist(8) + wristDist(12) + wristDist(16) + wristDist(20)) * 0.25;
+          slot.openFactor = Math.max(0, Math.min(1, (avgTipDist / palmSize - 0.95) / 0.95));
+
           const rawPinch = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y) / palmSize;
           slot.pinchRatio = slot.pinchRatioFilter.filter(rawPinch, timeSec);
 
@@ -525,12 +589,15 @@
             y: (thumbTip.y + indexTip.y) * 0.5
           };
 
-          // Hysteresis + 2-frame debounce for rock-solid pinch without flicker
+          // Suppress false pinches when hand is clearly clenched into a tight FIST!
+          const looksLikeFist = slot.extendedCount === 0 && slot.openFactor < 0.24;
+
+          // Hysteresis + 3-frame debounce for rock-solid pinch without accidental flicker
           if (!slot.isPinching) {
-            if (slot.pinchRatio < 0.36) {
+            if (!looksLikeFist && slot.pinchRatio < 0.34) {
               slot.pinchFrames++;
               slot.releaseFrames = 0;
-              if (slot.pinchFrames >= 2) {
+              if (slot.pinchFrames >= 3) {
                 slot.isPinching = true;
                 slot.pinchJustStarted = true;
                 slot.pinchFrames = 0;
@@ -539,7 +606,7 @@
               slot.pinchFrames = 0;
             }
           } else {
-            if (slot.pinchRatio > 0.5) {
+            if (slot.pinchRatio > 0.49 || looksLikeFist) {
               slot.releaseFrames++;
               slot.pinchFrames = 0;
               if (slot.releaseFrames >= 2) {
@@ -550,6 +617,24 @@
             } else {
               slot.releaseFrames = 0;
             }
+          }
+
+          // Clean debounced semantic hand pose label (prevents flickering)
+          let rawPose = 'RELAXED';
+          if (slot.isPinching) rawPose = 'PINCH';
+          else if (looksLikeFist || (slot.extendedCount === 0 && slot.openFactor < 0.34)) rawPose = 'FIST';
+          else if (idxExt && !midExt && !ringExt && !pnkExt) rawPose = 'POINT';
+          else if (idxExt && midExt && !ringExt && !pnkExt) rawPose = 'PEACE';
+          else if (slot.extendedCount >= 3 || slot.openFactor > 0.65) rawPose = 'OPEN';
+
+          if (rawPose === slot.candidatePose) {
+            slot.candidatePoseFrames++;
+            if (slot.candidatePoseFrames >= 2 && slot.pose !== rawPose) {
+              slot.pose = rawPose;
+            }
+          } else {
+            slot.candidatePose = rawPose;
+            slot.candidatePoseFrames = 1;
           }
         }
       }
