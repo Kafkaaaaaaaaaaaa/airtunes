@@ -77,6 +77,12 @@
 
       // 6. Empty canvas gentle guidance when all strings are cleared & no anchor placed yet
       if (
+        state.mode === 'orchestra' &&
+        state.strings.length === 0 &&
+        (!state.waveTrails || state.waveTrails.size === 0)
+      ) {
+        this.drawOrchestraHint(ctx, w, h, nowSec, state.cameraLive);
+      } else if (
         state.mode === 'wave' &&
         state.strings.length === 0 &&
         (!state.waveTrails || state.waveTrails.size === 0)
@@ -103,7 +109,12 @@
         this.drawWaveRibbons(ctx, state.waveTrails);
       }
 
-      // 6d. Clap-to-clear magnetic convergence indicator when hands come close
+      // 6d. Orchestra conducting arcs & live section bloom
+      if (state.mode === 'orchestra') {
+        this.drawOrchestraStage(ctx, w, h, nowSec, state.orchestraLevels, state.hands);
+      }
+
+      // 6e. Clap-to-clear magnetic convergence indicator when hands come close
       if (state.clapCue) {
         this.drawClapCue(ctx, state.clapCue);
       }
@@ -675,6 +686,20 @@
         }
       }
 
+      // Clean live gesture pose badge beneath wrist (helps confirm camera reads you cleanly!)
+      if (hand.pose && hand.pose !== 'RELAXED') {
+        const wrist = lms[0];
+        const badgeColor =
+          hand.pose === 'PINCH'
+            ? 'rgba(240, 201, 135, 0.88)'
+            : hand.pose === 'FIST'
+              ? 'rgba(248, 113, 113, 0.72)'
+              : hand.pose === 'OPEN'
+                ? 'rgba(91, 228, 168, 0.65)'
+                : 'rgba(147, 197, 253, 0.68)';
+        this.drawPill(ctx, wrist.x, wrist.y + 24, hand.pose, badgeColor);
+      }
+
       ctx.restore();
     }
 
@@ -867,6 +892,79 @@
       ctx.strokeStyle = `rgba(255, 236, 190, ${(strength * 0.72).toFixed(3)})`;
       ctx.lineWidth = 1.5 + strength * 1.5;
       ctx.stroke();
+      ctx.restore();
+    }
+
+    drawOrchestraHint(ctx, w, h, nowSec, cameraLive) {
+      const cx = w * 0.5;
+      const baseY = h - 76;
+      const maxR = Math.min(w * 0.46, h * 0.78);
+      const cy = Math.min(h * 0.73, baseY - maxR * 0.22);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(243, 245, 248, 0.86)';
+      ctx.font = '500 14.5px "Space Grotesk", sans-serif';
+      ctx.fillText(
+        cameraLive
+          ? 'Wave your fingers to conduct the orchestra'
+          : 'Move your cursor to conduct violins, harp & cellos',
+        cx,
+        cy
+      );
+      ctx.font = '400 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.5)';
+      ctx.fillText('Flutter fingers = harp · Open wide = brass swell · Fist = hush · Clap = clear', cx, cy + 22);
+      ctx.restore();
+    }
+
+    drawOrchestraStage(ctx, w, h, nowSec, levels, hands) {
+      const lv = levels || { strings: 0, brass: 0, cello: 0, harp: 0, timpani: 0 };
+      const cx = w * 0.5;
+      const baseY = h - 76;
+      const maxR = Math.min(w * 0.46, h * 0.78);
+
+      ctx.save();
+      // Three delicate luminous amphitheatre arcs representing orchestra sections!
+      const sections = [
+        { label: 'VIOLINS', r: maxR * 0.92, val: lv.strings, rgb: '219, 234, 255' },
+        { label: 'HARP & HORNS', r: maxR * 0.68, val: Math.max(lv.harp, lv.brass), rgb: '240, 201, 135' },
+        { label: 'CELLOS & BASS', r: maxR * 0.44, val: Math.max(lv.cello, lv.timpani), rgb: '245, 166, 91' }
+      ];
+
+      for (const sec of sections) {
+        const a = 0.08 + sec.val * 0.44;
+        ctx.beginPath();
+        ctx.arc(cx, baseY, sec.r, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.strokeStyle = `rgba(${sec.rgb}, ${a.toFixed(3)})`;
+        ctx.lineWidth = 1.2 + sec.val * 4.5;
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.font = '500 9.5px "JetBrains Mono", monospace';
+        ctx.fillStyle = `rgba(${sec.rgb}, ${(0.22 + sec.val * 0.55).toFixed(3)})`;
+        ctx.fillText(sec.label, cx, baseY - sec.r - 8);
+      }
+
+      // Delicate conductor glow halo radiating from open fingertips
+      if (hands && hands.length > 0) {
+        for (const hand of hands) {
+          const palm = hand.palmCenter || hand.landmarks[9];
+          const rad = 32 + (hand.openFactor || 0.3) * 44;
+          const g = ctx.createRadialGradient(palm.x, palm.y, 4, palm.x, palm.y, rad);
+          if (hand.pose === 'FIST') {
+            g.addColorStop(0, 'rgba(248, 113, 113, 0.14)');
+            g.addColorStop(1, 'rgba(248, 113, 113, 0)');
+          } else {
+            g.addColorStop(0, `rgba(240, 201, 135, ${(0.12 + lv.strings * 0.2).toFixed(3)})`);
+            g.addColorStop(1, 'rgba(240, 201, 135, 0)');
+          }
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(palm.x, palm.y, rad, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       ctx.restore();
     }
   }
