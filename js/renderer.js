@@ -77,6 +77,12 @@
 
       // 6. Empty canvas gentle guidance when all strings are cleared & no anchor placed yet
       if (
+        state.mode === 'wave' &&
+        state.strings.length === 0 &&
+        (!state.waveTrails || state.waveTrails.size === 0)
+      ) {
+        this.drawWaveHint(ctx, w, h, nowSec, state.cameraLive);
+      } else if (
         state.strings.length === 0 &&
         !state.pendingAnchor &&
         (!state.pullPreviews || state.pullPreviews.length === 0)
@@ -87,6 +93,19 @@
       // 6b. Floating Anchor Point #1 when placing a two-point string in air
       if (state.pendingAnchor) {
         this.drawPendingAnchor(ctx, state.pendingAnchor, nowSec);
+      }
+
+      // 6c. Wave melody mode ghost filaments & silky ribbons
+      if (state.ghostFilaments && state.ghostFilaments.length > 0) {
+        this.drawGhostFilaments(ctx, state.ghostFilaments, nowSec);
+      }
+      if (state.waveTrails && state.waveTrails.size > 0) {
+        this.drawWaveRibbons(ctx, state.waveTrails);
+      }
+
+      // 6d. Clap-to-clear magnetic convergence indicator when hands come close
+      if (state.clapCue) {
+        this.drawClapCue(ctx, state.clapCue);
       }
 
       // 7. Harmonic ripples (behind strings)
@@ -746,6 +765,108 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(text, px, py + 0.5);
+      ctx.restore();
+    }
+
+    drawWaveHint(ctx, w, h, nowSec, cameraLive) {
+      const cx = w * 0.5;
+      const cy = h * 0.49;
+      const span = Math.min(260, w * 0.34);
+
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i <= 64; i++) {
+        const t = i / 64;
+        const x = cx - span + t * span * 2;
+        const env = Math.sin(Math.PI * t);
+        const y = cy + Math.sin(t * Math.PI * 3.5 + nowSec * 2.8) * 18 * env;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = 'rgba(240, 201, 135, 0.36)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
+      ctx.font = '500 15px "Space Grotesk", sans-serif';
+      ctx.fillText(
+        cameraLive
+          ? 'Wave your hands in air to weave melodies'
+          : 'Move or drag across the canvas to weave melodies',
+        cx,
+        cy + 42
+      );
+      ctx.font = '400 11.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.46)';
+      ctx.fillText('Higher = brighter notes · Left/Right = tone & pan · Clap hands to clear', cx, cy + 64);
+      ctx.restore();
+    }
+
+    drawWaveRibbons(ctx, waveTrails) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const trail of waveTrails.values()) {
+        if (!trail || trail.length < 2) continue;
+        for (let i = 1; i < trail.length; i++) {
+          const p0 = trail[i - 1];
+          const p1 = trail[i];
+          const frac = i / trail.length;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.strokeStyle = `rgba(${p1.rgb}, ${(frac * 0.52).toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.8, frac * 6.5);
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(255, 250, 238, ${(frac * 0.42).toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.4, frac * 1.4);
+          ctx.stroke();
+        }
+        const head = trail[trail.length - 1];
+        ctx.beginPath();
+        ctx.arc(head.x, head.y, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff9ed';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    drawGhostFilaments(ctx, ghostFilaments, nowSec) {
+      ctx.save();
+      for (const g of ghostFilaments) {
+        const p = g.age / g.life;
+        const alpha = (1 - p) * (1 - p);
+        const halfLen = (48 + (1 - p) * 26) * (g.scale || 1);
+        const vib = Math.sin(nowSec * 52 + g.phase) * 7 * (1 - p);
+
+        ctx.beginPath();
+        ctx.moveTo(g.x - halfLen, g.y);
+        ctx.quadraticCurveTo(g.x, g.y + vib, g.x + halfLen, g.y);
+        ctx.strokeStyle = `rgba(${g.rgb}, ${(alpha * 0.48).toFixed(3)})`;
+        ctx.lineWidth = 3.2 * (1 - p * 0.5);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(g.x - halfLen, g.y);
+        ctx.quadraticCurveTo(g.x, g.y + vib, g.x + halfLen, g.y);
+        ctx.strokeStyle = `rgba(255, 250, 238, ${(alpha * 0.85).toFixed(3)})`;
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    drawClapCue(ctx, cue) {
+      const { x, y, strength } = cue;
+      const r = 14 + (1 - strength) * 34;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255, 236, 190, ${(strength * 0.72).toFixed(3)})`;
+      ctx.lineWidth = 1.5 + strength * 1.5;
+      ctx.stroke();
       ctx.restore();
     }
   }
