@@ -38,9 +38,15 @@
 
     <!-- Top-right camera / tracking status & utilities -->
     <div class="hud-top-right">
-      <button id="btn-camera" class="pill-status" type="button" title="Toggle webcam hand tracking">
+      <button id="btn-camera" class="pill-status" type="button" title="Toggle PC webcam hand tracking">
         <span id="camera-dot" class="status-dot"></span>
         <span id="camera-label">Enable Camera</span>
+      </button>
+      <button id="btn-camera-switch" class="icon-btn" type="button" title="Switch webcam device" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M23 4v6h-6M1 20v-6h6" />
+          <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+        </svg>
       </button>
       <button id="btn-strum-all" class="icon-btn" type="button" title="Strum all strings (Space)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
@@ -83,6 +89,13 @@
         <button id="btn-close-drawer" class="drawer-close" type="button" aria-label="Close studio panel">×</button>
       </div>
       <div class="drawer-grid">
+        <label class="control-row">
+          <span>PC Camera</span>
+          <select id="select-camera">
+            <option value="">Auto (Prefer PC Webcam)</option>
+          </select>
+        </label>
+
         <label class="control-row">
           <span>Scale Snap</span>
           <select id="select-scale">
