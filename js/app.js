@@ -1,0 +1,1198 @@
+(function () {
+  'use strict';
+
+  const { Theory, GuitarEngine, HandTracker, StageRenderer, STRUM_TIPS } = window.AirGuitar;
+  const { midiToName, lengthToMidi, buildPresetStrings, detectChord, noteColor } = Theory;
+
+  // ── Geometry helpers ────────────────────────────────────────────────────────
+  function dist(a, b) {
+    return Math.hypot(b.x - a.x, b.y - a.y);
+  }
+
+  function pointToSegment(p, a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-4) return { dist: dist(p, a), t: 0.5, closest: { x: a.x, y: a.y } };
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+    const cx = a.x + t * dx;
+    const cy = a.y + t * dy;
+    return { dist: Math.hypot(p.x - cx, p.y - cy), t, closest: { x: cx, y: cy } };
+  }
+
+  // Exact 2D swept segment intersection so fast finger strums never miss a thin string
+  function segmentsIntersect(p1, p2, a, b) {
+    const rX = p2.x - p1.x;
+    const rY = p2.y - p1.y;
+    const sX = b.x - a.x;
+    const sY = b.y - a.y;
+    const denom = rX * sY - rY * sX;
+    if (Math.abs(denom) < 1e-6) return null;
+    const qpx = a.x - p1.x;
+    const qpy = a.y - p1.y;
+    const u = (qpx * rY - qpy * rX) / denom;
+    const t = (qpx * sY - qpy * sX) / denom;
+    if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+      return {
+        t: u, // ratio along string A -> B
+        x: a.x + u * sX,
+        y: a.y + u * sY
+      };
+    }
+    return null;
+  }
+
+  // ── DOM References ──────────────────────────────────────────────────────────
+  const stageEl = document.getElementById('stage');
+  const canvas = document.getElementById('canvas');
+  const video = document.getElementById('webcam');
+  const welcomeEl = document.getElementById('welcome');
+  const btnStartCam = document.getElementById('btn-start-camera');
+  const btnStartMouse = document.getElementById('btn-start-mouse');
+  const btnCamera = document.getElementById('btn-camera');
+  const cameraDot = document.getElementById('camera-dot');
+  const cameraLabel = document.getElementById('camera-label');
+  const btnStrumAll = document.getElementById('btn-strum-all');
+  const btnUndo = document.getElementById('btn-undo');
+  const btnMute = document.getElementById('btn-mute');
+  const iconVolOn = document.getElementById('icon-vol-on');
+  const iconVolOff = document.getElementById('icon-vol-off');
+  const btnFullscreen = document.getElementById('btn-fullscreen');
+  const btnStudio = document.getElementById('btn-studio');
+  const btnCloseDrawer = document.getElementById('btn-close-drawer');
+  const studioDrawer = document.getElementById('studio-drawer');
+  const chordReadout = document.getElementById('chord-readout');
+  const noteReadout = document.getElementById('note-readout');
+  const stringCountEl = document.getElementById('string-count');
+  const hintBanner = document.getElementById('hint-banner');
+
+  const selectScale = document.getElementById('select-scale');
+  const rangeVolume = document.getElementById('range-volume');
+  const outVolume = document.getElementById('out-volume');
+  const rangeReverb = document.getElementById('range-reverb');
+  const outReverb = document.getElementById('out-reverb');
+  const rangeDelay = document.getElementById('range-delay');
+  const outDelay = document.getElementById('out-delay');
+  const rangeSustain = document.getElementById('range-sustain');
+  const outSustain = document.getElementById('out-sustain');
+  const rangeCamOpacity = document.getElementById('range-cam-opacity');
+  const outCamOpacity = document.getElementById('out-cam-opacity');
+  const toggleMirror = document.getElementById('toggle-mirror');
+  const toggleLabels = document.getElementById('toggle-labels');
+  const toggleHands = document.getElementById('toggle-hands');
+  const toggleAirFret = document.getElementById('toggle-air-fret');
+
+  // ── Core Subsystems ─────────────────────────────────────────────────────────
+  const audio = new GuitarEngine();
+  const tracker = new HandTracker(video);
+  const renderer = new StageRenderer(canvas, video);
+
+  // ── Application State ───────────────────────────────────────────────────────
+  let nextStringId = 1;
+  let strings = [];
+  let undoStack = [];
+  let viewportW = window.innerWidth;
+  let viewportH = window.innerHeight;
+
+  let mode = 'hybrid'; // hybrid | pluck | pull | erase
+  let presetKey = 'standard';
+  let scaleKey = 'minorPentatonicE';
+  let airFretEnabled = false;
+
+  // VFX
+  const particles = [];
+  const ripples = [];
+  const floatLabels = [];
+  const fingerTrails = new Map();
+  let strumTrail = [];
+
+  // Interaction state
+  const fingerLastPos = new Map(); // key: `${slotId}:${tipIdx}` -> {x,y}
+  const strumCooldowns = new Map(); // key: `${actor}:${stringId}` -> lastMs
+  const handActions = new Map(); // slotId -> { type: 'pull'|'grab'|'peg', ... }
+  let dualPull = null; // { slots: [0,1], midi }
+  let mouseAction = null; // { type: 'pull'|'grab'|'peg'|'strum'|'erase', ... }
+  let hoveredStringId = null;
+  let hoveredPeg = null;
+  let hintTimer = null;
+  let lastNoteText = 'Ready';
+  let lastNoteAt = 0;
+
+  // ── String Management & Undo ────────────────────────────────────────────────
+  function createString(a, b, baseMidi, label) {
+    return {
+      id: nextStringId++,
+      a: { x: a.x, y: a.y },
+      b: { x: b.x, y: b.y },
+      baseMidi,
+      fretOffset: 0,
+      bendSt: 0,
+      energy: 0,
+      decaySec: 3.5,
+      phase: Math.random() * Math.PI * 2,
+      lastPluckAt: 0,
+      grab: null,
+      label: label || ''
+    };
+  }
+
+  function snapshotUndo() {
+    undoStack.push(
+      strings.map((s) => ({
+        id: s.id,
+        a: { x: s.a.x, y: s.a.y },
+        b: { x: s.b.x, y: s.b.y },
+        baseMidi: s.baseMidi,
+        label: s.label
+      }))
+    );
+    if (undoStack.length > 30) undoStack.shift();
+    btnUndo.disabled = undoStack.length === 0;
+  }
+
+  function restoreUndo() {
+    if (undoStack.length === 0) return;
+    const snap = undoStack.pop();
+    strings = snap.map((s) => ({
+      id: s.id,
+      a: { x: s.a.x, y: s.a.y },
+      b: { x: s.b.x, y: s.b.y },
+      baseMidi: s.baseMidi,
+      fretOffset: 0,
+      bendSt: 0,
+      energy: 0,
+      decaySec: 3.2,
+      phase: Math.random() * Math.PI * 2,
+      lastPluckAt: 0,
+      grab: null,
+      label: s.label
+    }));
+    btnUndo.disabled = undoStack.length === 0;
+    updateStringCount();
+    showHint('Undid last string change');
+  }
+
+  function loadPreset(key, saveUndo = true) {
+    if (saveUndo && strings.length > 0) snapshotUndo();
+    presetKey = key;
+    const defs = buildPresetStrings(key, viewportW, viewportH);
+    strings = defs.map((d) => createString(d.a, d.b, d.baseMidi, d.label));
+    handActions.clear();
+    dualPull = null;
+    mouseAction = null;
+    updateStringCount();
+
+    document.querySelectorAll('[data-preset]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.preset === key);
+    });
+
+    if (key === 'clear') {
+      showHint('Canvas cleared — pinch & drag in air to pull out your own strings!');
+    } else if (key === 'harp') {
+      showHint('Pentatonic Air-Harp ready — sweep fingertips across!');
+    } else if (key === 'openG') {
+      showHint('Open G tuning (D-G-D-G-B-D) — press Space to strum a huge chord!');
+    } else {
+      showHint('6-String Standard (E-A-D-G-B-E) ready');
+    }
+  }
+
+  function updateStringCount() {
+    const n = strings.length;
+    stringCountEl.textContent = n === 1 ? '1 string' : `${n} strings`;
+  }
+
+  function showHint(text, ms = 2600) {
+    hintBanner.textContent = text;
+    hintBanner.classList.add('show');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => hintBanner.classList.remove('show'), ms);
+  }
+
+  function setMode(nextMode) {
+    mode = nextMode;
+    stageEl.dataset.mode = nextMode;
+    document.querySelectorAll('[data-mode]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.mode === nextMode);
+    });
+    const labels = {
+      hybrid: 'Hybrid — open hand plucks · pinch pulls new or bends existing strings',
+      pluck: 'Pluck mode — swipe or drag freely across strings to strum',
+      pull: 'Pull New — drag or pinch empty air to stretch thin new strings',
+      erase: 'Cut mode — swipe or click any string to snap & remove it'
+    };
+    showHint(labels[nextMode] || nextMode);
+  }
+
+  // ── Visual FX Emitters ──────────────────────────────────────────────────────
+  function emitPluckFX(x, y, midi, velocity, nx, ny) {
+    const { glowRgb } = noteColor(midi);
+    const count = Math.round(7 + velocity * 14);
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.random() - 0.5) * 1.4;
+      const sign = Math.random() < 0.5 ? -1 : 1;
+      const speed = (38 + Math.random() * 145) * (0.55 + velocity * 0.7);
+      const vx = (nx * sign + -ny * spread) * speed;
+      const vy = (ny * sign + nx * spread) * speed;
+      particles.push({
+        x,
+        y,
+        vx,
+        vy,
+        size: 1.2 + Math.random() * 2.2,
+        life: 0.35 + Math.random() * 0.38,
+        age: 0,
+        alpha: 0.75 + Math.random() * 0.25,
+        rgb: i % 3 === 0 ? '255, 248, 228' : glowRgb
+      });
+    }
+    ripples.push({
+      x,
+      y,
+      r0: 4,
+      dr: 34 + velocity * 42,
+      life: 0.48 + velocity * 0.2,
+      age: 0,
+      alpha: 0.42 + velocity * 0.25,
+      rgb: glowRgb
+    });
+    floatLabels.push({
+      x,
+      y: y - 14,
+      vy: -30,
+      text: midiToName(midi),
+      life: 0.75,
+      age: 0,
+      rgb: glowRgb
+    });
+  }
+
+  function emitCutFX(s) {
+    const { glowRgb } = noteColor(s.baseMidi);
+    for (let i = 0; i < 24; i++) {
+      const t = i / 23;
+      const x = s.a.x + (s.b.x - s.a.x) * t;
+      const y = s.a.y + (s.b.y - s.a.y) * t;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 25 + Math.random() * 90;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 1.4 + Math.random() * 1.8,
+        life: 0.45 + Math.random() * 0.3,
+        age: 0,
+        alpha: 0.85,
+        rgb: i % 4 === 0 ? '252, 165, 165' : glowRgb
+      });
+    }
+  }
+
+  function emitLockFX(a, b, midi) {
+    const { glowRgb } = noteColor(midi);
+    for (const pt of [a, b]) {
+      ripples.push({ x: pt.x, y: pt.y, r0: 4, dr: 42, life: 0.55, age: 0, alpha: 0.7, rgb: glowRgb });
+    }
+    for (let i = 0; i < 16; i++) {
+      const t = i / 15;
+      particles.push({
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        vx: (Math.random() - 0.5) * 40,
+        vy: (Math.random() - 0.5) * 40,
+        size: 1.5 + Math.random() * 1.5,
+        life: 0.4 + Math.random() * 0.25,
+        age: 0,
+        alpha: 0.85,
+        rgb: '255, 246, 218'
+      });
+    }
+  }
+
+  // ── Pluck & Cut Actions ─────────────────────────────────────────────────────
+  function triggerPluck(s, pickPos, hitX, hitY, velocity = 0.8, bendStartSt = 0) {
+    const now = performance.now();
+    const midi = s.baseMidi + (s.fretOffset || 0);
+    const pan = (hitX / Math.max(1, viewportW) - 0.5) * 1.15;
+    const clampedPick = Math.max(0.06, Math.min(0.45, pickPos <= 0.5 ? pickPos : 1 - pickPos));
+
+    const decaySec = audio.pluck(s.id, midi, {
+      velocity,
+      pickPos: clampedPick,
+      pan,
+      bendStartSt
+    });
+
+    s.energy = Math.max(s.energy, Math.min(1.25, 0.35 + velocity * 0.82));
+    s.decaySec = Math.max(0.9, decaySec);
+    s.lastPluckAt = now;
+
+    const dx = s.b.x - s.a.x;
+    const dy = s.b.y - s.a.y;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    emitPluckFX(hitX, hitY, midi + bendStartSt, velocity, -dy / len, dx / len);
+
+    lastNoteText = midiToName(midi);
+    lastNoteAt = now;
+    noteReadout.textContent = lastNoteText;
+  }
+
+  function cutString(s) {
+    snapshotUndo();
+    audio.playCutSnap(s.baseMidi);
+    audio.dampString(s.id, 0.88);
+    emitCutFX(s);
+    strings = strings.filter((item) => item.id !== s.id);
+    updateStringCount();
+  }
+
+  function strumAllStrings() {
+    audio.ensureReady();
+    if (strings.length === 0) {
+      showHint('No strings yet — pull one out of thin air first!');
+      return;
+    }
+    // Order strings from bass/low to treble/high for a realistic downstrum sweep
+    const ordered = [...strings].sort((a, b) => a.baseMidi - b.baseMidi);
+    ordered.forEach((s, idx) => {
+      setTimeout(() => {
+        if (!strings.includes(s)) return;
+        const t = 0.62 + (Math.random() - 0.5) * 0.06;
+        const hx = s.a.x + (s.b.x - s.a.x) * t;
+        const hy = s.a.y + (s.b.y - s.a.y) * t;
+        triggerPluck(s, t, hx, hy, 0.72 + Math.random() * 0.2);
+      }, idx * 28);
+    });
+  }
+
+  function finalizeNewString(a, b, midi) {
+    const length = dist(a, b);
+    if (length < 78) return null;
+    snapshotUndo();
+    const s = createString(a, b, midi);
+    strings.push(s);
+    updateStringCount();
+    audio.playLockChime(midi);
+    emitLockFX(a, b, midi);
+    // Give the freshly pulled string a soft welcoming shimmer pluck!
+    const mx = (a.x + b.x) * 0.5;
+    const my = (a.y + b.y) * 0.5;
+    triggerPluck(s, 0.34, mx, my, 0.56);
+    showHint(`String created: ${midiToName(midi)} — swipe to play or pinch to bend!`);
+    return s;
+  }
+
+  function computeBend(s, pullPt) {
+    const dx = s.b.x - s.a.x;
+    const dy = s.b.y - s.a.y;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / len;
+    const ny = dx / len;
+    const rawPerp = (pullPt.x - s.a.x) * nx + (pullPt.y - s.a.y) * ny;
+    // Elastic bowstring resistance curve so string stays taut & controlled
+    const maxVisualPull = Math.min(135, len * 0.38);
+    const sign = rawPerp >= 0 ? 1 : -1;
+    const clampedPull = sign * Math.min(maxVisualPull, Math.abs(rawPerp) * 0.88);
+    const mid = {
+      x: s.a.x + dx * Math.max(0.18, Math.min(0.82, ((pullPt.x - s.a.x) * dx + (pullPt.y - s.a.y) * dy) / (len * len))),
+      y: s.a.y + dy * Math.max(0.18, Math.min(0.82, ((pullPt.x - s.a.x) * dx + (pullPt.y - s.a.y) * dy) / (len * len)))
+    };
+    const visualPt = { x: mid.x + nx * clampedPull, y: mid.y + ny * clampedPull };
+    const absPull = Math.abs(clampedPull);
+    const bendSt = Math.min(5.5, (absPull / Math.max(70, maxVisualPull)) * 4.2);
+    return { visualPt, pullDist: absPull, bendSt, nx, ny };
+  }
+
+  function findNearestPeg(pt, maxDist = 24) {
+    let best = null;
+    let bestD = maxDist;
+    for (const s of strings) {
+      for (const end of ['a', 'b']) {
+        const d = dist(pt, s[end]);
+        if (d < bestD) {
+          bestD = d;
+          best = { stringId: s.id, string: s, end, dist: d };
+        }
+      }
+    }
+    return best;
+  }
+
+  function findNearestString(pt, maxDist = 30) {
+    let best = null;
+    let bestD = maxDist;
+    for (const s of strings) {
+      const info = pointToSegment(pt, s.a, s.b);
+      if (info.dist < bestD) {
+        bestD = info.dist;
+        best = { string: s, dist: info.dist, t: info.t, closest: info.closest };
+      }
+    }
+    return best;
+  }
+
+  // ── Hand Tracking Gesture Engine ────────────────────────────────────────────
+  function processHands(hands, nowMs) {
+    const diag = Math.hypot(viewportW, viewportH);
+    let tensionActive = false;
+    let tensionMidi = 55;
+    let tensionIntensity = 0;
+    const pullPreviews = [];
+
+    // Update trails
+    for (const hand of hands) {
+      const tip = hand.landmarks[8];
+      const key = `${hand.slotId}:8`;
+      let trail = fingerTrails.get(key);
+      if (!trail) {
+        trail = [];
+        fingerTrails.set(key, trail);
+      }
+      trail.push({ x: tip.x, y: tip.y });
+      if (trail.length > 10) trail.shift();
+    }
+    // Clear trails for absent hands
+    for (const key of [...fingerTrails.keys()]) {
+      const slotId = Number(key.split(':')[0]);
+      if (!hands.some((h) => h.slotId === slotId)) {
+        fingerTrails.delete(key);
+      }
+    }
+
+    // Optional Air-Fret: left-most non-pinching hand sets fret offsets on nearby strings
+    if (airFretEnabled && hands.length >= 1) {
+      const fretHand = hands.find((h) => !h.isPinching && h.landmarks[8].x < viewportW * 0.54);
+      for (const s of strings) {
+        let newFret = 0;
+        if (fretHand) {
+          const tip = fretHand.landmarks[8];
+          const info = pointToSegment(tip, s.a, s.b);
+          if (info.dist < 34 && info.t >= 0.04 && info.t <= 0.46) {
+            newFret = Math.max(0, Math.min(8, Math.round(((info.t - 0.04) / 0.42) * 8)));
+          }
+        }
+        if (newFret !== s.fretOffset) {
+          s.fretOffset = newFret;
+          if (s.energy > 0.05) {
+            audio.setBend(s.id, s.bendSt || 0, s.baseMidi + newFret);
+          }
+        }
+      }
+    } else {
+      for (const s of strings) {
+        if (s.fretOffset !== 0) s.fretOffset = 0;
+      }
+    }
+
+    // Check Two-Hand Simultaneous Pinch Pull! (Stretch a thin string right between both hands!)
+    if (
+      (mode === 'hybrid' || mode === 'pull') &&
+      hands.length === 2 &&
+      hands[0].isPinching &&
+      hands[1].isPinching &&
+      !dualPull
+    ) {
+      const a0 = handActions.get(hands[0].slotId);
+      const a1 = handActions.get(hands[1].slotId);
+      const canPromote =
+        (!a0 || a0.type === 'pull') &&
+        (!a1 || a1.type === 'pull') &&
+        (hands[0].pinchJustStarted || hands[1].pinchJustStarted || (a0 && a1));
+
+      if (canPromote) {
+        // Only activate if neither hand grabbed an existing string/peg
+        handActions.delete(hands[0].slotId);
+        handActions.delete(hands[1].slotId);
+        dualPull = {
+          slots: [hands[0].slotId, hands[1].slotId],
+          midi: lengthToMidi(dist(hands[0].pinchPos, hands[1].pinchPos), diag, scaleKey),
+          lastA: { x: hands[0].pinchPos.x, y: hands[0].pinchPos.y },
+          lastB: { x: hands[1].pinchPos.x, y: hands[1].pinchPos.y }
+        };
+      }
+    }
+
+    if (dualPull) {
+      const h0 = hands.find((h) => h.slotId === dualPull.slots[0]);
+      const h1 = hands.find((h) => h.slotId === dualPull.slots[1]);
+      if (!h0 || !h1 || !h0.isPinching || !h1.isPinching) {
+        const p0 = h0 ? h0.pinchPos : dualPull.lastA;
+        const p1 = h1 ? h1.pinchPos : dualPull.lastB;
+        if (p0 && p1) {
+          finalizeNewString(p0, p1, dualPull.midi);
+        }
+        dualPull = null;
+      } else {
+        const a = h0.pinchPos;
+        const b = h1.pinchPos;
+        dualPull.lastA = { x: a.x, y: a.y };
+        dualPull.lastB = { x: b.x, y: b.y };
+        const l = dist(a, b);
+        dualPull.midi = lengthToMidi(l, diag, scaleKey);
+        const valid = l >= 78;
+        pullPreviews.push({ a, b, midi: dualPull.midi, valid, dual: true });
+        if (valid) {
+          tensionActive = true;
+          tensionMidi = dualPull.midi;
+          tensionIntensity = Math.min(1, l / 520);
+        }
+        // Skip per-hand actions while dual-pulling
+        return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+      }
+    }
+
+    // Per-hand pinch actions (pull new string, grab & bend string, retune peg) + open-finger strums
+    for (const hand of hands) {
+      const slotId = hand.slotId;
+      const pinchPos = hand.pinchPos;
+
+      // 1. Pinch Start
+      if (hand.pinchJustStarted) {
+        if (mode === 'erase') {
+          const hit = findNearestString(pinchPos, 32);
+          if (hit) cutString(hit.string);
+        } else if (mode === 'pull') {
+          handActions.set(slotId, {
+            type: 'pull',
+            start: { x: pinchPos.x, y: pinchPos.y },
+            midi: 55
+          });
+        } else if (mode === 'hybrid') {
+          const pegHit = findNearestPeg(pinchPos, 28);
+          if (pegHit) {
+            snapshotUndo();
+            handActions.set(slotId, { type: 'peg', stringId: pegHit.stringId, end: pegHit.end });
+          } else {
+            const strHit = findNearestString(pinchPos, 32);
+            if (strHit) {
+              handActions.set(slotId, { type: 'grab', stringId: strHit.string.id });
+            } else {
+              // Empty air -> PULL OUT A NEW THIN STRING!
+              handActions.set(slotId, {
+                type: 'pull',
+                start: { x: pinchPos.x, y: pinchPos.y },
+                midi: 55
+              });
+            }
+          }
+        }
+      }
+
+      // 2. Pinch Held
+      const act = handActions.get(slotId);
+      if (hand.isPinching && act) {
+        if (act.type === 'pull') {
+          const l = dist(act.start, pinchPos);
+          act.midi = lengthToMidi(l, diag, scaleKey);
+          const valid = l >= 78;
+          pullPreviews.push({ a: act.start, b: pinchPos, midi: act.midi, valid, dual: false });
+          if (valid) {
+            tensionActive = true;
+            tensionMidi = act.midi;
+            tensionIntensity = Math.min(1, l / 480);
+          }
+        } else if (act.type === 'grab') {
+          const s = strings.find((item) => item.id === act.stringId);
+          if (s) {
+            const bInfo = computeBend(s, pinchPos);
+            s.bendSt = bInfo.bendSt;
+            s.grab = { x: bInfo.visualPt.x, y: bInfo.visualPt.y, pullDist: bInfo.pullDist };
+            audio.setBend(s.id, bInfo.bendSt);
+            tensionActive = true;
+            tensionMidi = s.baseMidi + (s.fretOffset || 0) + bInfo.bendSt;
+            tensionIntensity = Math.min(1, bInfo.pullDist / 110);
+          }
+        } else if (act.type === 'peg') {
+          const s = strings.find((item) => item.id === act.stringId);
+          if (s) {
+            s[act.end] = { x: pinchPos.x, y: pinchPos.y };
+            s.baseMidi = lengthToMidi(dist(s.a, s.b), diag, scaleKey);
+            tensionActive = true;
+            tensionMidi = s.baseMidi;
+            tensionIntensity = 0.45;
+          }
+        }
+      }
+
+      // 3. Pinch Released
+      if (hand.pinchJustEnded && act) {
+        if (act.type === 'pull') {
+          finalizeNewString(act.start, pinchPos, act.midi);
+        } else if (act.type === 'grab') {
+          const s = strings.find((item) => item.id === act.stringId);
+          if (s && s.grab) {
+            const vel = Math.max(0.48, Math.min(1.15, 0.48 + (s.grab.pullDist / 90) * 0.65));
+            const bendStart = s.bendSt || 0;
+            const gx = s.grab.x;
+            const gy = s.grab.y;
+            s.grab = null;
+            s.bendSt = 0;
+            // Real bowstring TWANG release!
+            triggerPluck(s, 0.28, gx, gy, vel, bendStart);
+          }
+        }
+        handActions.delete(slotId);
+      }
+
+      // 4. Open fingertip sweeping (Air Strum / Pluck / Erase!)
+      if (!hand.isPinching && !act && (mode === 'hybrid' || mode === 'pluck' || mode === 'erase')) {
+        for (const tipIdx of STRUM_TIPS) {
+          const curr = hand.landmarks[tipIdx];
+          const key = `${slotId}:${tipIdx}`;
+          const prev = fingerLastPos.get(key);
+          if (prev) {
+            const speed = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+            // Ignore tiny jitter movements below 3.5px
+            if (speed > 3.5) {
+              for (const s of [...strings]) {
+                const hit = segmentsIntersect(prev, curr, s.a, s.b);
+                if (!hit) continue;
+                const coolKey = `h${slotId}:${tipIdx}:${s.id}`;
+                const lastHit = strumCooldowns.get(coolKey) || 0;
+                if (nowMs - lastHit < 105) continue;
+                strumCooldowns.set(coolKey, nowMs);
+
+                if (mode === 'erase') {
+                  cutString(s);
+                } else {
+                  const vel = Math.max(0.26, Math.min(1.12, speed / 34 + 0.18));
+                  triggerPluck(s, hit.t, hit.x, hit.y, vel);
+                }
+              }
+            }
+          }
+          fingerLastPos.set(key, { x: curr.x, y: curr.y });
+        }
+      } else {
+        // Keep last pos synced so exiting a pinch doesn't cause a false teleport strum!
+        for (const tipIdx of STRUM_TIPS) {
+          fingerLastPos.set(`${slotId}:${tipIdx}`, {
+            x: hand.landmarks[tipIdx].x,
+            y: hand.landmarks[tipIdx].y
+          });
+        }
+      }
+    }
+
+    // Cleanup orphaned hand actions if a hand disappeared
+    for (const [slotId, act] of [...handActions.entries()]) {
+      if (!hands.some((h) => h.slotId === slotId)) {
+        if (act.type === 'grab') {
+          const s = strings.find((item) => item.id === act.stringId);
+          if (s) {
+            s.grab = null;
+            s.bendSt = 0;
+          }
+        }
+        handActions.delete(slotId);
+      }
+    }
+
+    return { tensionActive, tensionMidi, tensionIntensity, pullPreviews };
+  }
+
+  // ── Pointer (Mouse / Touch) Parity ──────────────────────────────────────────
+  function getCanvasPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button === 2) e.preventDefault();
+    audio.ensureReady();
+    if (!audio.initialized) {
+      audio.init().catch(() => {});
+    }
+    canvas.setPointerCapture(e.pointerId);
+    const pt = getCanvasPos(e);
+    const diag = Math.hypot(viewportW, viewportH);
+
+    // Shift+Drag or Right-Click = instant Strum sweep in ANY mode
+    if (e.shiftKey || e.button === 2 || mode === 'pluck') {
+      mouseAction = { type: 'strum', prev: pt };
+      strumTrail = [pt];
+      return;
+    }
+
+    if (mode === 'erase') {
+      mouseAction = { type: 'erase', prev: pt };
+      const hit = findNearestString(pt, 26);
+      if (hit) cutString(hit.string);
+      return;
+    }
+
+    if (mode === 'pull') {
+      mouseAction = { type: 'pull', start: pt, curr: pt, midi: 55 };
+      return;
+    }
+
+    // Hybrid mode: peg -> bend string -> empty air pulls out a new thin string!
+    const pegHit = findNearestPeg(pt, 22);
+    if (pegHit) {
+      snapshotUndo();
+      mouseAction = { type: 'peg', stringId: pegHit.stringId, end: pegHit.end, curr: pt };
+      return;
+    }
+
+    const strHit = findNearestString(pt, 22);
+    if (strHit) {
+      mouseAction = {
+        type: 'grab',
+        stringId: strHit.string.id,
+        start: pt,
+        curr: pt,
+        t: strHit.t,
+        moved: 0
+      };
+      return;
+    }
+
+    // Dragging in empty air pulls out a fresh thin string!
+    mouseAction = {
+      type: 'pull',
+      start: pt,
+      curr: pt,
+      midi: lengthToMidi(0, diag, scaleKey)
+    };
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const pt = getCanvasPos(e);
+    const diag = Math.hypot(viewportW, viewportH);
+
+    // Update hover state when idle
+    if (!mouseAction) {
+      const peg = findNearestPeg(pt, 22);
+      hoveredPeg = peg ? { stringId: peg.stringId, end: peg.end } : null;
+      const str = findNearestString(pt, 20);
+      hoveredStringId = str ? str.string.id : null;
+      return;
+    }
+
+    if (mouseAction.type === 'strum') {
+      const prev = mouseAction.prev;
+      const speed = Math.hypot(pt.x - prev.x, pt.y - prev.y);
+      strumTrail.push(pt);
+      if (strumTrail.length > 14) strumTrail.shift();
+      const nowMs = performance.now();
+      for (const s of strings) {
+        const hit = segmentsIntersect(prev, pt, s.a, s.b);
+        if (!hit) continue;
+        const coolKey = `m:${s.id}`;
+        if (nowMs - (strumCooldowns.get(coolKey) || 0) < 85) continue;
+        strumCooldowns.set(coolKey, nowMs);
+        const vel = Math.max(0.32, Math.min(1.12, speed / 26 + 0.24));
+        triggerPluck(s, hit.t, hit.x, hit.y, vel);
+      }
+      mouseAction.prev = pt;
+    } else if (mouseAction.type === 'erase') {
+      const prev = mouseAction.prev;
+      for (const s of [...strings]) {
+        if (segmentsIntersect(prev, pt, s.a, s.b)) {
+          cutString(s);
+        }
+      }
+      mouseAction.prev = pt;
+    } else if (mouseAction.type === 'pull') {
+      mouseAction.curr = pt;
+      mouseAction.midi = lengthToMidi(dist(mouseAction.start, pt), diag, scaleKey);
+    } else if (mouseAction.type === 'grab') {
+      mouseAction.curr = pt;
+      mouseAction.moved = Math.max(mouseAction.moved, dist(mouseAction.start, pt));
+      const s = strings.find((item) => item.id === mouseAction.stringId);
+      if (s && mouseAction.moved > 5) {
+        const bInfo = computeBend(s, pt);
+        s.bendSt = bInfo.bendSt;
+        s.grab = { x: bInfo.visualPt.x, y: bInfo.visualPt.y, pullDist: bInfo.pullDist };
+        audio.setBend(s.id, bInfo.bendSt);
+      }
+    } else if (mouseAction.type === 'peg') {
+      mouseAction.curr = pt;
+      const s = strings.find((item) => item.id === mouseAction.stringId);
+      if (s) {
+        s[mouseAction.end] = { x: pt.x, y: pt.y };
+        s.baseMidi = lengthToMidi(dist(s.a, s.b), diag, scaleKey);
+      }
+    }
+  });
+
+  function endMouseAction(e) {
+    if (!mouseAction) return;
+    const pt = getCanvasPos(e);
+    if (mouseAction.type === 'pull') {
+      finalizeNewString(mouseAction.start, pt, mouseAction.midi);
+    } else if (mouseAction.type === 'grab') {
+      const s = strings.find((item) => item.id === mouseAction.stringId);
+      if (s) {
+        if (s.grab && s.grab.pullDist > 8) {
+          const vel = Math.max(0.55, Math.min(1.15, 0.5 + (s.grab.pullDist / 90) * 0.62));
+          const gx = s.grab.x;
+          const gy = s.grab.y;
+          const bendStart = s.bendSt || 0;
+          s.grab = null;
+          s.bendSt = 0;
+          triggerPluck(s, mouseAction.t, gx, gy, vel, bendStart);
+        } else {
+          // Simple click/tap on string -> crisp pluck!
+          s.grab = null;
+          s.bendSt = 0;
+          triggerPluck(s, mouseAction.t, pt.x, pt.y, 0.78);
+        }
+      }
+    }
+    mouseAction = null;
+    strumTrail = [];
+    audio.updateTensionTone(false);
+  }
+
+  canvas.addEventListener('pointerup', endMouseAction);
+  canvas.addEventListener('pointercancel', endMouseAction);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // ── Keyboard Controls ───────────────────────────────────────────────────────
+  const KEY_PLUCK_MAP = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'];
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    const k = e.key.toLowerCase();
+
+    if ((e.ctrlKey || e.metaKey) && k === 'z') {
+      e.preventDefault();
+      restoreUndo();
+      return;
+    }
+
+    if (k === ' ') {
+      e.preventDefault();
+      strumAllStrings();
+      return;
+    }
+    if (k === '1') { setMode('hybrid'); return; }
+    if (k === '2') { setMode('pluck'); return; }
+    if (k === '3') { setMode('pull'); return; }
+    if (k === '4') { setMode('erase'); return; }
+    if (k === 'm') { toggleMute(); return; }
+    if (k === 'f') { toggleFullscreen(); return; }
+
+    const idx = KEY_PLUCK_MAP.indexOf(k);
+    if (idx !== -1 && idx < strings.length) {
+      audio.ensureReady();
+      const s = strings[idx];
+      const t = 0.28 + Math.random() * 0.14;
+      const hx = s.a.x + (s.b.x - s.a.x) * t;
+      const hy = s.a.y + (s.b.y - s.a.y) * t;
+      triggerPluck(s, t, hx, hy, 0.8);
+    }
+  });
+
+  // ── UI Wiring ───────────────────────────────────────────────────────────────
+  function updateCameraStatus(status, text) {
+    cameraDot.className = 'status-dot';
+    if (status === 'loading') cameraDot.classList.add('loading');
+    else if (status === 'live') cameraDot.classList.add('live');
+    else if (status === 'error') cameraDot.classList.add('error');
+    btnCamera.classList.toggle('active', status === 'live');
+    cameraLabel.textContent = text;
+  }
+
+  tracker.onStatus = updateCameraStatus;
+
+  async function startExperience(useCamera) {
+    welcomeEl.classList.add('hidden');
+    try {
+      await audio.init();
+    } catch (err) {
+      showHint('Audio initialization failed — check browser permissions');
+      console.error(err);
+    }
+    if (useCamera) {
+      const ok = await tracker.start(viewportW, viewportH);
+      if (ok) {
+        showHint('Show your hands! Open hand plucks · Pinch empty air to pull out strings');
+      } else {
+        showHint('Mouse / Touch ready — drag empty air to pull strings, Shift+drag to strum');
+      }
+    } else {
+      showHint('Mouse / Touch ready — drag empty air to pull strings, Shift+drag to strum');
+    }
+  }
+
+  btnStartCam.addEventListener('click', () => startExperience(true));
+  btnStartMouse.addEventListener('click', () => startExperience(false));
+
+  btnCamera.addEventListener('click', async () => {
+    await audio.init().catch(() => {});
+    if (tracker.running || tracker.loading) {
+      tracker.stop();
+      showHint('Camera stopped — mouse / touch active');
+    } else {
+      await tracker.start(viewportW, viewportH);
+    }
+  });
+
+  btnStrumAll.addEventListener('click', () => {
+    audio.init().then(strumAllStrings).catch(() => {});
+  });
+
+  btnUndo.addEventListener('click', restoreUndo);
+
+  function toggleMute() {
+    const next = !audio.muted;
+    audio.setMuted(next);
+    iconVolOn.hidden = next;
+    iconVolOff.hidden = !next;
+    showHint(next ? 'Audio muted' : 'Audio unmuted');
+  }
+  btnMute.addEventListener('click', toggleMute);
+
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    } else {
+      document.exitFullscreen().catch(() => {});
+    }
+  }
+  btnFullscreen.addEventListener('click', toggleFullscreen);
+
+  document.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  });
+
+  document.querySelectorAll('[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => loadPreset(btn.dataset.preset));
+  });
+
+  document.querySelectorAll('[data-voice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = btn.dataset.voice;
+      audio.setVoice(v);
+      document.querySelectorAll('[data-voice]').forEach((el) => {
+        el.classList.toggle('active', el.dataset.voice === v);
+      });
+      showHint(`Voice: ${btn.textContent}`);
+    });
+  });
+
+  function setDrawerOpen(open) {
+    studioDrawer.hidden = !open;
+    btnStudio.classList.toggle('active', open);
+    btnStudio.setAttribute('aria-expanded', String(open));
+  }
+  btnStudio.addEventListener('click', () => setDrawerOpen(studioDrawer.hidden));
+  btnCloseDrawer.addEventListener('click', () => setDrawerOpen(false));
+
+  selectScale.addEventListener('change', () => {
+    scaleKey = selectScale.value;
+    showHint(`Scale snap: ${selectScale.options[selectScale.selectedIndex].text}`);
+  });
+
+  rangeVolume.addEventListener('input', () => {
+    const v = Number(rangeVolume.value);
+    audio.setMasterVolume(v);
+    outVolume.textContent = `${Math.round(v * 100)}%`;
+  });
+
+  rangeReverb.addEventListener('input', () => {
+    const v = Number(rangeReverb.value);
+    audio.setReverb(v);
+    outReverb.textContent = `${Math.round(v * 100)}%`;
+  });
+
+  rangeDelay.addEventListener('input', () => {
+    const v = Number(rangeDelay.value);
+    audio.setDelay(v);
+    outDelay.textContent = `${Math.round(v * 100)}%`;
+  });
+
+  rangeSustain.addEventListener('input', () => {
+    const v = Number(rangeSustain.value);
+    audio.setSustain(v);
+    outSustain.textContent = `${v.toFixed(2)}×`;
+  });
+
+  rangeCamOpacity.addEventListener('input', () => {
+    const v = Number(rangeCamOpacity.value);
+    renderer.cameraOpacity = v;
+    outCamOpacity.textContent = `${Math.round(v * 100)}%`;
+  });
+
+  toggleMirror.addEventListener('change', () => {
+    tracker.mirror = toggleMirror.checked;
+    renderer.mirror = toggleMirror.checked;
+  });
+
+  toggleLabels.addEventListener('change', () => {
+    renderer.showLabels = toggleLabels.checked;
+  });
+
+  toggleHands.addEventListener('change', () => {
+    renderer.showHands = toggleHands.checked;
+  });
+
+  toggleAirFret.addEventListener('change', () => {
+    airFretEnabled = toggleAirFret.checked;
+    renderer.airFret = airFretEnabled;
+    showHint(airFretEnabled ? 'Air-Fret neck ON — hover left hand along left half of strings' : 'Air-Fret neck OFF');
+  });
+
+  // ── Resize preserving string proportions ────────────────────────────────────
+  function handleResize() {
+    const prevW = viewportW;
+    const prevH = viewportH;
+    const size = renderer.resize();
+    viewportW = size.width;
+    viewportH = size.height;
+    if (prevW > 0 && prevH > 0 && strings.length > 0) {
+      const sx = viewportW / prevW;
+      const sy = viewportH / prevH;
+      for (const s of strings) {
+        s.a.x *= sx;
+        s.a.y *= sy;
+        s.b.x *= sx;
+        s.b.y *= sy;
+      }
+    }
+  }
+  window.addEventListener('resize', handleResize);
+
+  // ── Main 60fps Loop ─────────────────────────────────────────────────────────
+  let lastFrameMs = performance.now();
+  let lastChordUpdate = 0;
+
+  function tick(nowMs) {
+    const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
+    lastFrameMs = nowMs;
+    const nowSec = nowMs / 1000;
+
+    // 1. Hand tracking detection & gesture interaction
+    const hands = tracker.detect(nowMs, viewportW, viewportH);
+    const gestureOut = processHands(hands, nowMs);
+
+    // 2. Include mouse pull preview & tension sound
+    const pullPreviews = gestureOut.pullPreviews;
+    let tensionActive = gestureOut.tensionActive;
+    let tensionMidi = gestureOut.tensionMidi;
+    let tensionIntensity = gestureOut.tensionIntensity;
+
+    if (mouseAction) {
+      if (mouseAction.type === 'pull') {
+        const l = dist(mouseAction.start, mouseAction.curr);
+        const valid = l >= 78;
+        pullPreviews.push({
+          a: mouseAction.start,
+          b: mouseAction.curr,
+          midi: mouseAction.midi,
+          valid,
+          dual: false
+        });
+        if (valid) {
+          tensionActive = true;
+          tensionMidi = mouseAction.midi;
+          tensionIntensity = Math.min(1, l / 480);
+        }
+      } else if (mouseAction.type === 'grab') {
+        const s = strings.find((item) => item.id === mouseAction.stringId);
+        if (s && s.grab) {
+          tensionActive = true;
+          tensionMidi = s.baseMidi + s.bendSt;
+          tensionIntensity = Math.min(1, s.grab.pullDist / 110);
+        }
+      } else if (mouseAction.type === 'peg') {
+        const s = strings.find((item) => item.id === mouseAction.stringId);
+        if (s) {
+          tensionActive = true;
+          tensionMidi = s.baseMidi;
+          tensionIntensity = 0.45;
+        }
+      }
+    }
+
+    audio.updateTensionTone(tensionActive, tensionMidi, tensionIntensity);
+
+    // 3. String vibration energy decay
+    for (const s of strings) {
+      if (s.energy > 0.001) {
+        const decayRate = Math.pow(0.012, dt / Math.max(0.7, s.decaySec));
+        s.energy *= decayRate;
+        if (s.energy < 0.002) s.energy = 0;
+      }
+    }
+
+    // 4. Particles, ripples & floating labels physics
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.age += dt;
+      if (pt.age >= pt.life) {
+        particles.splice(i, 1);
+        continue;
+      }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vx *= 0.94;
+      pt.vy = pt.vy * 0.94 + 28 * dt; // subtle gravity drift
+    }
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.age += dt;
+      if (r.age >= r.life) ripples.splice(i, 1);
+    }
+
+    for (let i = floatLabels.length - 1; i >= 0; i--) {
+      const l = floatLabels[i];
+      l.age += dt;
+      if (l.age >= l.life) floatLabels.splice(i, 1);
+      else l.y += l.vy * dt;
+    }
+
+    // 5. Chord recognition readout
+    if (nowMs - lastChordUpdate > 140) {
+      lastChordUpdate = nowMs;
+      const ringingMidis = strings
+        .filter((s) => s.energy > 0.14)
+        .map((s) => s.baseMidi + (s.fretOffset || 0));
+      const chord = detectChord(ringingMidis);
+      if (chord) {
+        chordReadout.textContent = chord;
+        chordReadout.hidden = false;
+      } else {
+        chordReadout.hidden = true;
+      }
+      if (nowMs - lastNoteAt > 3600 && ringingMidis.length === 0) {
+        noteReadout.textContent = 'Ready';
+      }
+    }
+
+    // 6. Render stage frame
+    renderer.render(
+      {
+        strings,
+        hands,
+        pullPreviews,
+        ripples,
+        particles,
+        floatLabels,
+        fingerTrails,
+        strumTrail,
+        hoveredStringId,
+        hoveredPeg,
+        mode,
+        cameraLive: tracker.running && tracker.hasCamera,
+        audioLevel: audio.getOutputLevel()
+      },
+      nowSec,
+      dt
+    );
+
+    requestAnimationFrame(tick);
+  }
+
+  // ── Bootstrap ───────────────────────────────────────────────────────────────
+  const initSize = renderer.resize();
+  viewportW = initSize.width;
+  viewportH = initSize.height;
+  stageEl.dataset.mode = mode;
+  loadPreset('standard', false);
+  requestAnimationFrame(tick);
+})();
