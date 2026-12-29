@@ -97,7 +97,7 @@
   let viewportH = window.innerHeight;
 
   let mode = 'hybrid'; // hybrid | pluck | pull | erase
-  let presetKey = 'standard';
+  let presetKey = 'clear';
   let scaleKey = 'minorPentatonicE';
   let airFretEnabled = false;
 
@@ -113,6 +113,8 @@
   const strumCooldowns = new Map(); // key: `${actor}:${stringId}` -> lastMs
   const handActions = new Map(); // slotId -> { type: 'pull'|'grab'|'peg', ... }
   let dualPull = null; // { slots: [0,1], midi }
+  let pendingAnchor = null; // { x, y } for pinch point A -> pinch point B string creation
+  let lastPointerPos = null;
   let mouseAction = null; // { type: 'pull'|'grab'|'peg'|'strum'|'erase', ... }
   let hoveredStringId = null;
   let hoveredPeg = null;
@@ -181,6 +183,7 @@
     strings = defs.map((d) => createString(d.a, d.b, d.baseMidi, d.label));
     handActions.clear();
     dualPull = null;
+    pendingAnchor = null;
     mouseAction = null;
     updateStringCount();
 
@@ -189,7 +192,7 @@
     });
 
     if (key === 'clear') {
-      showHint('Canvas cleared — pinch & drag in air to pull out your own strings!');
+      showHint('Empty air — pinch two points in air to pull out a thin string', 3400);
     } else if (key === 'harp') {
       showHint('Pentatonic Air-Harp ready — sweep fingertips across!');
     } else if (key === 'openG') {
@@ -504,6 +507,7 @@
 
       if (canPromote) {
         // Only activate if neither hand grabbed an existing string/peg
+        pendingAnchor = null;
         handActions.delete(hands[0].slotId);
         handActions.delete(hands[1].slotId);
         dualPull = {
@@ -552,8 +556,23 @@
       // 1. Pinch Start
       if (hand.pinchJustStarted) {
         if (mode === 'erase') {
+          pendingAnchor = null;
           const hit = findNearestString(pinchPos, 32);
           if (hit) cutString(hit.string);
+        } else if (pendingAnchor && (mode === 'pull' || mode === 'hybrid')) {
+          const span = dist(pendingAnchor, pinchPos);
+          if (span < 48) {
+            pendingAnchor = null;
+            showHint('Anchor cleared');
+          } else if (span >= 78) {
+            const midi = lengthToMidi(span, diag, scaleKey);
+            finalizeNewString(pendingAnchor, pinchPos, midi);
+            pendingAnchor = null;
+          } else {
+            showHint('Move farther from Point A before pinching Point B');
+          }
+          // Skip starting another action on this same completion pinch
+          continue;
         } else if (mode === 'pull') {
           handActions.set(slotId, {
             type: 'pull',
@@ -620,7 +639,15 @@
       // 3. Pinch Released
       if (hand.pinchJustEnded && act) {
         if (act.type === 'pull') {
-          finalizeNewString(act.start, pinchPos, act.midi);
+          const span = dist(act.start, pinchPos);
+          if (span >= 78) {
+            finalizeNewString(act.start, pinchPos, act.midi);
+          } else {
+            // Quick pinch at Point A -> drop floating anchor, wait for Point B pinch!
+            pendingAnchor = { x: act.start.x, y: act.start.y };
+            audio.playLockChime(67);
+            showHint('Point A set — pinch a second point in air to stretch the string!', 3200);
+          }
         } else if (act.type === 'grab') {
           const s = strings.find((item) => item.id === act.stringId);
           if (s && s.grab) {
@@ -718,9 +745,24 @@
     }
 
     if (mode === 'erase') {
+      pendingAnchor = null;
       mouseAction = { type: 'erase', prev: pt };
       const hit = findNearestString(pt, 26);
       if (hit) cutString(hit.string);
+      return;
+    }
+
+    if (pendingAnchor && (mode === 'pull' || mode === 'hybrid')) {
+      const span = dist(pendingAnchor, pt);
+      if (span < 42) {
+        pendingAnchor = null;
+        showHint('Anchor cleared');
+      } else if (span >= 78) {
+        finalizeNewString(pendingAnchor, pt, lengthToMidi(span, diag, scaleKey));
+        pendingAnchor = null;
+      } else {
+        showHint('Click farther from Point A to stretch the string');
+      }
       return;
     }
 
@@ -761,6 +803,7 @@
 
   canvas.addEventListener('pointermove', (e) => {
     const pt = getCanvasPos(e);
+    lastPointerPos = pt;
     const diag = Math.hypot(viewportW, viewportH);
 
     // Update hover state when idle
@@ -823,7 +866,14 @@
     if (!mouseAction) return;
     const pt = getCanvasPos(e);
     if (mouseAction.type === 'pull') {
-      finalizeNewString(mouseAction.start, pt, mouseAction.midi);
+      const span = dist(mouseAction.start, pt);
+      if (span >= 78) {
+        finalizeNewString(mouseAction.start, pt, mouseAction.midi);
+      } else {
+        pendingAnchor = { x: mouseAction.start.x, y: mouseAction.start.y };
+        audio.playLockChime(67);
+        showHint('Point A set — click a second point to pull the string!', 3000);
+      }
     } else if (mouseAction.type === 'grab') {
       const s = strings.find((item) => item.id === mouseAction.stringId);
       if (s) {
@@ -865,6 +915,11 @@
       return;
     }
 
+    if (k === 'escape' && pendingAnchor) {
+      pendingAnchor = null;
+      showHint('Anchor cleared');
+      return;
+    }
     if (k === ' ') {
       e.preventDefault();
       strumAllStrings();
@@ -1226,12 +1281,30 @@
       }
     }
 
-    // 6. Render stage frame
+    // 6. Build live pendingAnchor preview object for rendering
+    let pendingAnchorRender = null;
+    if (pendingAnchor) {
+      const target = hands.length > 0 ? hands[0].pinchPos : lastPointerPos;
+      if (target) {
+        const span = dist(pendingAnchor, target);
+        pendingAnchorRender = {
+          a: pendingAnchor,
+          target,
+          midi: lengthToMidi(span, Math.hypot(viewportW, viewportH), scaleKey),
+          valid: span >= 78
+        };
+      } else {
+        pendingAnchorRender = { a: pendingAnchor, target: null, midi: 55, valid: false };
+      }
+    }
+
+    // 7. Render stage frame
     renderer.render(
       {
         strings,
         hands,
         pullPreviews,
+        pendingAnchor: pendingAnchorRender,
         ripples,
         particles,
         floatLabels,
@@ -1255,6 +1328,6 @@
   viewportW = initSize.width;
   viewportH = initSize.height;
   stageEl.dataset.mode = mode;
-  loadPreset('standard', false);
+  loadPreset('clear', false);
   requestAnimationFrame(tick);
 })();
